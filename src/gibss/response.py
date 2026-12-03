@@ -57,6 +57,7 @@ __all__ = [
     "CompressSelfNorm",
     "ExponentialFamily",
     "Gaussian",
+    "GroupedPH",
     "JJEnvelope",
     "JJFixed",
     "LogNormal",
@@ -2371,6 +2372,75 @@ class Poisson(ExponentialFamily):
 
     def shift_sums(self, offset, aux, op=None):
         return log_link_shift_sums(aux, offset, offset, op=op)
+
+
+def log1mexp(x):
+    """log(1 - e^{-x}) for x >= 0, stable at both ends (Maechler's split at log 2):
+    log(-expm1(-x)) for small x, log1p(-e^{-x}) for large x; -inf at x = 0."""
+    x = jnp.asarray(x)
+    small = x < jnp.log(2.0)
+    xs = jnp.where(small, x, 1.0)
+    xl = jnp.where(small, 1.0, x)
+    return jnp.where(small, jnp.log(-jnp.expm1(-xs)), jnp.log1p(-jnp.exp(-xl)))
+
+
+def cloglog_phi(x):
+    """phi(x) = x / (e^x - 1): the eta-derivative of log(1 - e^{-mu}) at mu = x.
+    Decreasing from 1 (x = 0) to 0; x e^{-x} in the tail."""
+    x = jnp.asarray(x)
+    tiny = x < 1e-8
+    big = x > 40.0
+    xm = jnp.where(tiny | big, 1.0, x)
+    mid = xm / jnp.expm1(xm)
+    return jnp.where(tiny, 1.0 - 0.5 * x, jnp.where(big, x * jnp.exp(-x), mid))
+
+
+def cloglog_curv(x):
+    """h(x) = -x phi'(x) = x (x e^x - e^x + 1) / (e^x - 1)^2 >= 0: the negative
+    eta-curvature of log(1 - e^{-mu}) at mu = x. Series x/2 - x^2/6 at small x (the
+    closed form cancels catastrophically there), x (x - 1) e^{-x} in the tail."""
+    x = jnp.asarray(x)
+    small = x < 1e-3
+    big = x > 40.0
+    xm = jnp.where(small | big, 1.0, x)
+    em1 = jnp.expm1(xm)
+    mid = xm * (xm * (em1 + 1.0) - em1) / (em1 * em1)
+    return jnp.where(small, x * (0.5 - x / 6.0), jnp.where(big, x * (x - 1.0) * jnp.exp(-x), mid))
+
+
+@dataclass(frozen=True)
+class GroupedPH(ResponseModel):
+    """Proportional hazards observed as an ordered partition (`grouped_ph`): the row
+    response for Cox fits whose ranking has unordered blocks (ties, an unranked tail).
+
+    aux = (y, rho, interval). Two row types, selected per row by `interval`:
+
+      Poisson rows (interval = 0): the Breslow working likelihood, offset log Lambda_i,
+        y = 1 for an exact arrival, 0 for survival only (the last block).
+          loglik = y eta - e^eta
+      interval rows (interval = 1): "arrived inside block k, order unknown",
+        offset log dLambda_k, rho = Lambda_{k-1} / dLambda_k (cumulative hazard before
+        the block, in block units), so with mu = e^eta (= dLambda_k w):
+          loglik = log(1 - e^{-mu}) - rho mu
+          grad   = phi(mu) - rho mu,   phi(x) = x / (e^x - 1)
+          weight = h(mu) + rho mu,     h = -x phi'(x) >= 0  (exact: the row is concave)
+
+    rho is engine state (it moves with the baseline), so the kernels get it through the
+    family state, not `data` -- see `cox_poisson`'s grouped mode. Not an
+    ExponentialFamily (the interval row is not y eta - A(eta)), and no closed-form
+    `shift_sums`: the sparse background falls back to the row-sum / Chebyshev path."""
+
+    def terms(self, eta, aux):
+        y, rho, interval = aux
+        mu = jnp.exp(eta)
+        is_int = interval > 0
+        ll_int = log1mexp(mu) - rho * mu
+        g_int = cloglog_phi(mu) - rho * mu
+        w_int = cloglog_curv(mu) + rho * mu
+        loglik = jnp.where(is_int, ll_int, y * eta - mu)
+        grad = jnp.where(is_int, g_int, y - mu)
+        weight = jnp.where(is_int, w_int, mu)
+        return loglik, grad, weight
 
 
 def log_link_shift_sums(y, offset, log_rate, cap=None, op=None):

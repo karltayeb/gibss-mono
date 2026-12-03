@@ -56,11 +56,11 @@ the baseline IS the intercept).
 
 from __future__ import annotations
 
-from dataclasses import dataclass, replace
-
-import jax.numpy as jnp
+from dataclasses import dataclass, fields, replace
+from typing import Any
 
 import jax
+import jax.numpy as jnp
 
 from . import glm
 from .cox import (
@@ -77,21 +77,35 @@ from .cox import (
     prepare_sparse_cox_static_context,
 )
 from .engine import Schedule, fit_ibss, fit_ibss_greedy, replace_effect_in_gibss_state
+from .grouped_ph import (
+    CENSORED,
+    INTERVAL,
+    GroupedPHContext,
+    bins_from_ranking,
+    prepare_grouped_context,
+    solve_baseline,
+)
 from .linear import LinearData
-from .response import GH, Poisson, ResponseModel, Smoothed
+from .response import GH, GroupedPH, Poisson, ResponseModel, Smoothed
 from .response_ser import build_ser_state
 
 __all__ = [
+    "CoxGroupedFamilyState",
     "CoxPoissonData",
-    "prep_data",
     "breslow_log_cumhaz",
+    "default_schedule",
+    "fit_cox_susie",
+    "grouped_schedule",
+    "initialize_grouped_state",
+    "initialize_state",
+    "initialize_state_mean_message",
+    "prep_data",
+    "prep_rank_data",
     "set_null_baseline_step",
     "update_breslow_step",
     "update_effect_index_step",
-    "initialize_state",
-    "initialize_state_mean_message",
-    "default_schedule",
-    "fit_cox_susie",
+    "update_grouped_baseline_step",
+    "update_grouped_effect_index_step",
 ]
 
 
@@ -105,6 +119,9 @@ class CoxPoissonData(LinearData):
     # of cox.py's sparse partial-likelihood kernel, used by the profiled-baseline
     # read-out. None for dense X.
     sparse_static: SparseCoxStaticContext | None = None
+    # ordered-partition structure when the response is a RANKING (prep_rank_data); None
+    # for survival input. Only consulted by the grouped mode (interval rows present).
+    grouped: GroupedPHContext | None = None
 
 
 def prep_data(X, y=None, *, event_time=None, event_type=None, center=None, time_bins=None,
@@ -368,6 +385,122 @@ def default_schedule(baseline: str = "profiled") -> Schedule:
     )
 
 
+# --------------------------------------------------------------------------- rankings
+#
+# A ranking is an ordered partition (`grouped_ph`): blocks read in a direction, each
+# block's internal order unknown. Singleton blocks and a censored last block are the
+# ordinary Breslow/Poisson rows, so a ranking WITHOUT interior tie blocks runs the
+# standard path above unchanged (every baseline treatment, offset integration,
+# covariates). Interior blocks of d >= 2 under exact ties are interval rows
+# (`response.GroupedPH`): "grouped mode", a shared baseline only for now -- the
+# profiled partial-likelihood read-out (cox.py) has no interval rows.
+
+
+def _rank_bins(ranking, bins, top_k):
+    if (ranking is None) == (bins is None):
+        raise ValueError("Pass exactly one of ranking= or bins=.")
+    if bins is not None:
+        if top_k is not None:
+            raise ValueError("top_k applies to ranking=; with bins= put the tail in one block.")
+        return bins
+    return bins_from_ranking(ranking, top_k=top_k)
+
+
+def prep_rank_data(X, ranking=None, *, bins=None, top_k=None, direction="forward",
+                   ties="exact", center=None, covariates=None):
+    """Package (X, ranking) for the engine. `ranking` (n,): smaller = higher in the list
+    (rank 1 = top); equal values are tied (one block). `top_k` keeps the order of the
+    first k items and pools the rest into one unordered tail block. Or pass the
+    ordered partition directly as `bins` (0 = top). `direction`: "forward" (the top
+    arrives first: beta > 0 = higher in the list) or "reverse" (the list is read from
+    the bottom: beta > 0 = LOWER in the list). `ties`: "exact" (grouped rows) or
+    "breslow" (tied events, `cox_poisson`'s survival convention).
+
+    The data also carries the equivalent survival encoding (event time = block index
+    in fit order, censored = a d >= 2 last block under exact ties), which is the exact
+    model whenever there are no interior tie blocks."""
+    ctx = prepare_grouped_context(_rank_bins(ranking, bins, top_k), direction, ties)
+    event_type = (ctx.row_kind != CENSORED).astype(float)
+    data = prep_data(X, event_time=ctx.fit_time, event_type=event_type, center=center,
+                     covariates=covariates)
+    return replace(data, grouped=ctx)
+
+
+@dataclass(frozen=True, slots=True)
+class CoxGroupedFamilyState(glm.GLMFamilyState):
+    """glm family state + the interval rows' rho = Lambda_{k-1} / dLambda_k, refreshed
+    with the baseline (`glm_offset` carries log Lambda_k / log dLambda_k per row)."""
+
+    rho: Any = None
+
+    def __post_init__(self):
+        glm.GLMFamilyState.__post_init__(self)
+        if not isinstance(self.response, GroupedPH):
+            raise ValueError(
+                "grouped-mode Cox needs the GroupedPH response (no offset integration "
+                f"yet); got {self.response!r}."
+            )
+        if self.estimate_intercept:
+            raise ValueError("Cox has no intercept: the baseline absorbs it.")
+
+
+def _grouped_aux(data, state):
+    ctx = data.grouped
+    return (
+        jnp.asarray(data.y),
+        jnp.asarray(state.family_state.rho),
+        (ctx.row_kind == INTERVAL).astype(float),
+    )
+
+
+def update_grouped_baseline_step(data, state):
+    """Refresh the shared grouped baseline from the full predictor: Breslow jumps for the
+    event blocks, the 1-D profile for the interval blocks (`grouped_ph.solve_baseline`)."""
+    fs = state.family_state
+    base = solve_baseline(data.grouped, jnp.asarray(state.total_message.mean))
+    return replace(state, family_state=replace(fs, glm_offset=base.log_offset, rho=base.rho))
+
+
+def update_grouped_effect_index_step(data, l, state):
+    """glm's effect update with the GroupedPH aux (y, rho, interval) from the state."""
+    effect = state.single_effects[l]
+    fs = state.family_state
+    new_effect = glm._fit_effect(
+        data, fs, _grouped_aux(data, state), glm._effect_offset(fs, state),
+        effect.prior_variance, fs.quadrature_order,
+    )
+    return replace_effect_in_gibss_state(state, l, new_effect)
+
+
+def initialize_grouped_state(data, L=1, family_state_kwargs=None, prior_variance=1.0):
+    """Engine state for a ranking with interval rows (shared baseline, GroupedPH)."""
+    if data.grouped is None:
+        raise ValueError("grouped mode needs rank data: use prep_rank_data.")
+    if getattr(data, "covariates", None) is not None:
+        raise NotImplementedError("covariates are not supported with interval rows yet.")
+    state = initialize_state(data, L=L, response=GroupedPH(),
+                             family_state_kwargs=family_state_kwargs,
+                             prior_variance=prior_variance)
+    fs = state.family_state
+    fs = CoxGroupedFamilyState(**{f.name: getattr(fs, f.name) for f in fields(glm.GLMFamilyState)})
+    return update_grouped_baseline_step(data, replace(state, family_state=fs))
+
+
+def grouped_schedule() -> Schedule:
+    """glm's schedule with the grouped baseline refreshed before each effect (the shared
+    baseline, as `default_schedule(baseline="shared")` does with Breslow)."""
+    s = glm.default_schedule()
+    effect_update = tuple(
+        update_grouped_effect_index_step if step is glm.update_effect_index_step else step
+        for step in s.effect_update
+    )
+    return replace(
+        s,
+        before_effect_update=(update_grouped_baseline_step,) + s.before_effect_update,
+        effect_update=effect_update,
+    )
+
+
 def fit_cox_susie(
     X,
     event_time=None,
@@ -386,8 +519,14 @@ def fit_cox_susie(
     tol_L=1.0,  # L="auto": stop when an added effect's ser_log_bf < tol_L (nats)
     stride=1,  # L="auto": effects added per round (>1 brackets coarsely, still exact)
     time_bins=None,  # coarsen event times to speed the fit (see cox.coarsen_event_time)
+    # ranking input (instead of event_time/event_type), see prep_rank_data:
+    ranking=None,
+    bins=None,
+    top_k=None,
+    direction="forward",
+    ties="exact",
     # method="poisson" axes (ignored by "partial", which profiles the baseline exactly):
-    baseline="profiled",
+    baseline=None,  # default "profiled"; "shared" when the ranking has interval rows
     offset_integration="none",
     offset_quadrature_points=15,
     center=None,
@@ -410,7 +549,12 @@ def fit_cox_susie(
       only, so `baseline` / `offset_integration` do not apply.
 
     Survival response as `y=(n, 2)` [time, event] or `event_time=`/`event_type=`, as
-    in `cox.prep_data`. `center` (poisson only) pre-centers the design. `covariates`
+    in `cox.prep_data`. Or a RANKING (`ranking=` / `bins=`, with `top_k`, `direction`,
+    `ties`; see `prep_rank_data`): forward/reverse, full or top-k, with tied blocks.
+    A ranking with interior tie blocks under exact ties (including a reverse top-k
+    list, whose unranked tail is the first block) has interval rows and fits with a
+    shared baseline (`baseline` None/"shared"; method="poisson" only, no offset
+    integration or covariates yet). Without them it is the ordinary survival fit. `center` (poisson only) pre-centers the design. `covariates`
     (poisson only) adjusts for fixed covariates Z: gamma is the shared nuisance factor
     (no intercept column -- the Breslow baseline absorbs it), fit like the glm engine's.
     """
@@ -421,6 +565,44 @@ def fit_cox_susie(
     fs_kwargs = dict(estimate_prior_variance=bool(estimate_prior_variance),
                      prior_variance_scale=prior_variance_scale,
                      max_prior_variance=max_prior_variance, skl_tolerance=tol)
+    rank_input = ranking is not None or bins is not None
+    if rank_input and (y is not None or event_time is not None or event_type is not None):
+        raise ValueError("Pass a survival response or a ranking, not both.")
+    if rank_input and time_bins is not None:
+        raise ValueError("time_bins coarsens survival times; for a ranking pass bins= instead.")
+    if rank_input:
+        ctx = prepare_grouped_context(_rank_bins(ranking, bins, top_k), direction, ties)
+        if ctx.has_interval:
+            if method != "poisson":
+                raise ValueError(
+                    "method='partial' has no interval rows (tie blocks / an unranked "
+                    "tail under exact ties); use method='poisson' or ties='breslow'."
+                )
+            if baseline not in (None, "shared"):
+                raise ValueError(
+                    f"baseline={baseline!r} is not available with interval rows (tie "
+                    "blocks / an unranked tail under exact ties): the profiled "
+                    "read-out has no interval rows. Use baseline='shared' (the default "
+                    "here), or ties='breslow'."
+                )
+            if offset_integration != "none":
+                raise NotImplementedError("offset integration with interval rows")
+            if covariates is not None:
+                raise NotImplementedError("covariates with interval rows")
+            data = prep_rank_data(X, bins=_rank_bins(ranking, bins, top_k),
+                                  direction=direction, ties=ties, center=center)
+            state = initialize_grouped_state(
+                data, L=L_alloc, family_state_kwargs=fs_kwargs, prior_variance=prior_variance
+            )
+            sched = schedule if schedule is not None else grouped_schedule()
+            if greedy:
+                return fit_ibss_greedy(data, state, sched, tol_L=tol_L, stride=stride,
+                                       max_L=L_alloc, max_iter=max_iter)
+            return fit_ibss(data, state, sched, max_iter=max_iter)
+        # no interval rows: the ranking IS a survival response (block index = time,
+        # a d >= 2 last block censored under exact ties); the standard path fits it
+        event_time, event_type = ctx.fit_time, (ctx.row_kind != CENSORED).astype(float)
+    baseline = "profiled" if baseline is None else baseline
     if method == "poisson":
         if offset_integration == "none":
             response = Poisson()
