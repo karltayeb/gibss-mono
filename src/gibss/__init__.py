@@ -39,6 +39,7 @@ if os.environ.get("GIBSS_USE_JAX_CACHE", "").lower() in ("1", "true", "yes"):
 from ._logistic_intercept import _logistic_intercept
 from .cox_poisson import fit_cox_susie
 from .history import History, Snapshot
+from .lehmann_twogroup import fit_lehmann_twogroup_susie
 from .linear import fit_linear_susie
 from .methods import PRESETS, fit_glm_susie
 from .twogroup import fit_twogroup_susie
@@ -49,8 +50,9 @@ __all__ = [
     "Snapshot",
     "_logistic_intercept",
     "enable_compilation_cache",
-    "fit_glm_susie",
     "fit_cox_susie",
+    "fit_glm_susie",
+    "fit_lehmann_twogroup_susie",
     "fit_linear_susie",
     "fit_twogroup_susie",
 ]
