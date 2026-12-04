@@ -44,7 +44,7 @@ def test_covariate_free_fit_is_the_mle():
     ridge (thousands of iterations), which twogroup's 20-step warm start does not."""
     _, u, _ = _sim("survival", np.e)
     n = u.shape[0]
-    s = bt.fit_beta_twogroup_susie(np.zeros((n, 1)), u, L=1, center=False,
+    s = bt.fit_beta_twogroup_susie(np.zeros((n, 1)), u, form="survival", L=1, center=False,
                                    prior_variance=1e-8,
                                    family_state_kwargs={"estimate_prior_variance": False})
     t = np.log1p(-u)
@@ -70,3 +70,70 @@ def test_recovers_gene_set_under_the_right_form(form, lam):
     assert ez[z].mean() > 3 * ez[~z].mean()
     if form == "cdf":
         np.testing.assert_allclose(s.family_state.f1.lam, lam, rtol=0.2)
+
+
+def _sim_mixture(n=4000, p=30, seed=5, base=0.08, b=2.0, j=5):
+    """Non-null p-values from a two-component BUM: half Beta(0.03, 1), half Beta(0.4, 1)."""
+    rng = np.random.default_rng(seed)
+    X = (rng.random((n, p)) < 0.1).astype(float)
+    z = rng.random(n) < _sig(np.log(base / (1 - base)) + b * X[:, j])
+    U = rng.random(n)
+    a = np.where(rng.random(n) < 0.5, 0.03, 0.4)
+    return X, np.where(z, U ** (1 / a), U), z
+
+
+def test_beta_mixture_density_and_em_step():
+    grid = (0.05, 0.3, 0.7)
+    f1 = bt.BetaMixture(grid, weights=(0.2, 0.5, 0.3))
+    u = np.random.default_rng(0).random(300)
+    want = np.log(sum(w * beta_dist.pdf(u, a, 1) for w, a in zip(f1.weights, grid)))
+    np.testing.assert_allclose(f1.log_likelihood_nm(u, None), want, rtol=1e-10)
+    # one EM step: responsibility-weighted mass, normalized
+    ez = np.random.default_rng(1).random(300)
+    comp = np.stack([w * beta_dist.pdf(u, a, 1) for w, a in zip(f1.weights, grid)], 1)
+    r = comp / comp.sum(1, keepdims=True)
+    mass = (ez[:, None] * r).sum(0)
+    np.testing.assert_allclose(f1.update_nm(u, None, ez).weights, mass / mass.sum(), rtol=1e-10)
+    with pytest.raises(ValueError):
+        bt.BetaMixture((0.5, 1.0))
+
+
+def test_mixture_covariate_free_fit_is_the_mle():
+    """The warm start reaches the joint (pi, weights) MLE of the covariate-free mixture
+    (1 - pi) U + pi sum_k w_k Beta(a_k, 1); checked against L-BFGS on the same objective."""
+    _, u, _ = _sim_mixture()
+    n = u.shape[0]
+    grid = bt.default_grid()
+    s = bt.fit_beta_twogroup_susie(np.zeros((n, 1)), u, form="mixture", L=1, center=False,
+                                   prior_variance=1e-8,
+                                   family_state_kwargs={"estimate_prior_variance": False})
+    a = np.asarray(grid)
+    dens = a[None, :] * u[:, None] ** (a - 1)[None, :]
+
+    def ll(pi, w):
+        return np.sum(np.log(1 - pi + pi * dens @ w))
+
+    def nll(q):
+        w = np.exp(q[1:] - q[1:].max())
+        return -ll(_sig(q[0]), w / w.sum())
+
+    r = minimize(nll, np.zeros(a.size + 1), method="L-BFGS-B",
+                 options={"ftol": 1e-14, "gtol": 1e-10, "maxiter": 20000})
+    got = ll(_sig(s.family_state.intercept_value), np.asarray(s.family_state.f1.weights))
+    assert got >= -r.fun - 1e-4
+
+
+def test_mixture_recovers_gene_set_and_mixture_shape():
+    X, u, z = _sim_mixture()
+    s = bt.fit_beta_twogroup_susie(X, u, form="mixture", L=3, center=False)
+    pip = 1 - np.prod([1 - e.alpha for e in s.single_effects], axis=0)
+    assert pip[5] > 0.99
+    assert 0.03 < _sig(s.family_state.intercept_value) < 0.15
+    # The identified quantity is the non-null COUNT below a threshold, sum_i p_i F1(q):
+    # pi and the weak tail of f1 trade off (a BUM component puts mass up to p = 1), so
+    # F1 alone is not pinned, but the count of small non-null p-values is.
+    f1 = s.family_state.f1
+    mass = _sig(s.family_state.intercept_value + np.asarray(s.total_message.mean)).sum()
+    for q in (1e-6, 1e-3, 0.05):
+        fitted = mass * sum(w * q**a for w, a in zip(f1.weights, f1.grid))
+        np.testing.assert_allclose(fitted, np.sum(z & (u <= q)), rtol=0.1)
