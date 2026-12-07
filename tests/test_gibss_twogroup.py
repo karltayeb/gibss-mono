@@ -123,9 +123,9 @@ def _sparse_sim(binary, shift=0.0):
     return Xd, sparse.BCOO.fromdense(jax.numpy.asarray(Xd)), bhat, se
 
 
-# The spectral default needs a collapsible sparse design (0/1 membership here); a
-# continuous BCOO design runs the GH-smoothed quad kernel.
-_LAYOUTS = [(True, None), (False, lambda: Smoothed(TwoGroupMarginal(), GH(7)))]
+# The spectral default on 0/1 membership (the exact two-level collapse) and on continuous
+# values (the Chebyshev collapse, dense or BCOO); and the GH-smoothed quad kernel.
+_LAYOUTS = [(True, None), (False, None), (False, lambda: Smoothed(TwoGroupMarginal(), GH(7)))]
 
 
 @pytest.mark.parametrize("binary,response", _LAYOUTS)
@@ -174,12 +174,6 @@ def test_exact_offset_law_fit_agrees_with_gaussian_offset():
     ez = np.asarray(TG.compute_Ez(ex, data=data))
     assert np.all((ez > 0) & (ez < 1))
     np.testing.assert_allclose(ez, np.asarray(TG.compute_Ez(go)), atol=0.02)
-
-
-def test_sparse_continuous_design_needs_gh_response():
-    _, Xs, bhat, se = _sparse_sim(False)
-    with pytest.raises(ValueError, match="GH"):
-        _fit(Xs, bhat, se, center=False)
 
 
 def test_smoothed_response_recovers():

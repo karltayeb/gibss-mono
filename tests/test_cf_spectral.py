@@ -34,6 +34,8 @@ from gibss.cf_spectral import (
     DenseDesign,
     LevelDesign,
     Reference,
+    SparseChebDesign,
+    SparseDesign,
     _prepare,
     _spectral_terms,
     cheb_design,
@@ -46,6 +48,7 @@ from gibss.cf_spectral import (
     level_design,
     level_factor,
     ones_design,
+    sparse_design,
     spectral_null_loglik,
     two_level_design,
 )
@@ -58,10 +61,12 @@ from gibss.response import (
     Smoothed,
     TwoGroupMarginal,
 )
-from gibss.response_ser import _gh_rule
 
-GH_NODES, GH_LOGW = _gh_rule(120)
-GH_W = np.exp(GH_LOGW) / np.sqrt(np.pi)
+# E f(N(mu, var)) = sum_k GH_W_k f(mu + sqrt(2 var) GH_NODES_k): the trapezoid rule on
+# e^{-z^2}, exponentially accurate for the analytic integrands here (120-node GH was 9e-8
+# off at a sparse column's x^2 v ~ 13)
+GH_NODES = np.linspace(-14.0, 14.0, 2001)
+GH_W = np.exp(-GH_NODES**2) * (GH_NODES[1] - GH_NODES[0]) / np.sqrt(np.pi)
 OV = 0.1  # homogeneous zero-mean Gaussian offset (the shared intercept's variance)
 
 REFS = [Reference("null"), Reference("plugin"), Reference("gaussian", 8)]
@@ -90,6 +95,8 @@ def _problem(rng, layout, n=14, p=4, L=2):
     B[0, :] = 1.0  # no empty column
     if layout in ("dense_continuous", "dense_cheb"):  # every entry distinct: no collapse
         B = rng.normal(size=(n, p)) * np.exp(rng.normal(size=p) * 0.5)
+    if layout.startswith(("bcoo_continuous", "bcoo_cheb")):  # sparse, continuous values
+        B = B * rng.normal(size=(n, p)) * np.exp(rng.normal(size=p) * 0.5)
     if "levels" in layout:  # a dosage: 0/1/2, one column 0/2 only, one column 0/1 only
         B = rng.integers(0, 3, size=(n, p)).astype(float)
         B[:, 1] = 2.0 * (B[:, 1] > 0)
@@ -159,7 +166,7 @@ def _setup(layout, family, ref, seed=0):
         base, yleaf, s = Bernoulli(), jnp.asarray(y), np.ones(n)
     sm = CharFnSpectral(reference=ref.kind, mixture_order=ref.order)
     design = sm.design(X, colmean)
-    if layout == "dense_cheb":  # the Chebyshev-in-x collapse, converged
+    if "cheb" in layout:  # the Chebyshev-in-x collapse, converged
         design = cheb_design(design, 64)
     law = (jnp.full(p, 3.0), jnp.full(p, 2.0))  # generous reach for the grid
     aux = sm.build_spectral_aux(
@@ -172,7 +179,16 @@ def _setup(layout, family, ref, seed=0):
 
 LAYOUTS = ["dense01", "dense_centered", "bcoo", "bcoo_centered", "dense_continuous",
            "dense_cheb", "dense_levels", "dense_levels_centered", "bcoo_levels",
-           "bcoo_levels_centered"]
+           "bcoo_levels_centered", "bcoo_continuous", "bcoo_continuous_centered",
+           "bcoo_cheb", "bcoo_cheb_centered"]
+
+
+def _skip_kink(layout, ref):
+    """The Gaussian reference anchored at a centered sparse column's nonzero baseline has
+    a kink in x (b floored at 0): the Chebyshev collapse is not used there
+    (`CharFnSpectral.kernel_design` keeps the exact kernel)."""
+    if layout == "bcoo_cheb_centered" and ref.kind == "gaussian":
+        pytest.skip("kernel_design keeps the exact kernel here")
 
 
 @pytest.mark.parametrize("ref", REFS, ids=REF_IDS)
@@ -181,6 +197,7 @@ LAYOUTS = ["dense01", "dense_centered", "bcoo", "bcoo_centered", "dense_continuo
 def test_terms_match_enumerated_mixture(layout, family, ref):
     """The surrogate (relative to its own b = 0 value) and all five (m, s)-derivative
     channels match the enumerated mixture, under every reference."""
+    _skip_kink(layout, ref)
     P = _setup(layout, family, ref)
     rng = np.random.default_rng(1)
     p = P["Xt"].shape[1]
@@ -211,6 +228,7 @@ def test_terms_match_enumerated_mixture(layout, family, ref):
 def test_kernel_is_the_q2_cavi_optimum(layout, family, ref):
     """The solved (m, s) is stationary for the brute-force ELBO, elbo_rel equals it, and
     the null matches the enumeration."""
+    _skip_kink(layout, ref)
     P = _setup(layout, family, ref, seed=2)
     pv = 1.7
     eta = jnp.asarray(P["eta"])
@@ -272,7 +290,7 @@ def test_gaussian_offset_law_matches_moment_matched_gaussian(layout):
     y = (rng.uniform(size=n) < 0.4).astype(float)
     sm = CharFnSpectral(offset_law="gaussian")
     design = sm.design(X, colmean)
-    if layout == "dense_cheb":
+    if "cheb" in layout:
         design = cheb_design(design, 64)
     aux = sm.build_spectral_aux(
         Bernoulli(), jnp.asarray(y), X, [tuple(jnp.asarray(t) for t in e) for e in others],
@@ -363,8 +381,18 @@ def test_two_level_design_detection():
     assert isinstance(sm.design(jnp.asarray(rng.normal(size=(20, 5)))), DenseDesign)
     # a {0, 2} BCOO is not 0/1 membership but it IS two-valued: the level collapse takes it
     assert isinstance(sm.design(jsparse.BCOO.fromdense(jnp.asarray(2.0 * B))), LevelDesign)
-    with pytest.raises(ValueError, match="distinct values"):
-        sm.design(jsparse.BCOO.fromdense(jnp.asarray(rng.normal(size=(20, 5)))))
+    # a continuous BCOO: the sparse per-entry design (no dense fill), baseline 0, or -c_j
+    Xc = rng.normal(size=(20, 5)) * B
+    ds = sm.design(jsparse.BCOO.fromdense(jnp.asarray(Xc)))
+    assert isinstance(ds, SparseDesign) and ds.rows.shape[0] == int((Xc != 0).sum())
+    np.testing.assert_allclose(np.asarray(ds.base), 0.0)
+    np.testing.assert_allclose(np.asarray(ds.lo), np.minimum(Xc.min(0), 0.0))
+    c = Xc.mean(0)
+    dc = sparse_design(jsparse.BCOO.fromdense(jnp.asarray(Xc)), jnp.asarray(c))
+    dense = np.zeros_like(Xc) + np.asarray(dc.base)[None, :]
+    dense[np.asarray(dc.rows), np.asarray(dc.cols)] = np.asarray(dc.vals)
+    np.testing.assert_allclose(dense, Xc - c, atol=1e-14)
+    np.testing.assert_allclose(np.asarray(dc.hi), (Xc - c).max(0), atol=1e-14)
     one = ones_design(7)
     assert one.rows.shape == (7,) and float(one.lo[0]) == 0.0 and float(one.hi[0]) == 1.0
     assert ladder_ntau(33) == 33 and ladder_ntau(34) == 65 and ladder_ntau(5) == 33
@@ -406,6 +434,72 @@ def test_level_design_detection():
     many = np.arange(n * p).reshape(n, p) % (MAX_LEVELS + 1)
     assert level_design(many.astype(float)) is None
     assert level_design(np.where(many < MAX_LEVELS, many, 0).astype(float)) is not None
+
+
+@pytest.mark.parametrize("centered", [False, True], ids=["raw", "centered"])
+@pytest.mark.parametrize("ref", REFS, ids=REF_IDS)
+def test_sparse_continuous_kernel_equals_dense(ref, centered):
+    """On a sparse continuous design the per-entry sparse kernel (baseline + stored
+    entries) is the exact dense kernel, and the sparse Chebyshev collapse (row total +
+    stored-entry correction) is the dense collapse at the same N: same solve, log BF and
+    aliasing estimate, on the same aux. `kernel_design` picks the sparse collapse, except
+    for the Gaussian reference on a centered design (its anchor's kink)."""
+    rng = np.random.default_rng(12)
+    n, p = 300, 8
+    mask = rng.uniform(size=(n, p)) < 0.2
+    B = mask * rng.normal(size=(n, p)) * np.exp(rng.normal(size=p) * 0.5)
+    c = B.mean(0)
+    Xs = jsparse.BCOO.fromdense(jnp.asarray(B))
+    Xt = B - c if centered else B
+    colmean = jnp.asarray(c) if centered else None
+    y = jnp.asarray((rng.uniform(size=n) < 0.3).astype(float))
+    eta = jnp.asarray(rng.normal(size=n) * 0.7 - 0.8)
+    others = []
+    for _ in range(2):
+        a = np.exp(rng.normal(size=p))
+        others.append((jnp.asarray(a / a.sum()), jnp.asarray(rng.normal(size=p)),
+                       jnp.asarray(np.exp(rng.normal(size=p)) * 0.2)))
+    sm = CharFnSpectral(reference=ref.kind, mixture_order=ref.order)
+    ds = sm.design(Xs, colmean)
+    dd = dense_design(jnp.asarray(Xt))
+    assert isinstance(ds, SparseDesign)
+    law = (jnp.full(p, 2.0), jnp.full(p, 1.0))
+    aux = sm.build_spectral_aux(Bernoulli(), y, Xs, others, eta, ds, law, offset_var=OV,
+                                colmean=colmean)
+    pairs = [(ds, dd)]
+    if not (centered and ref.kind == "gaussian"):
+        pairs.append((cheb_design(ds, 32), cheb_design(dd, 32)))
+    for a, b in pairs:
+        got = glm_spectral_ser(a, aux, eta, 1.3, Bernoulli(), ref)
+        want = glm_spectral_ser(b, aux, eta, 1.3, Bernoulli(), ref)
+        for g, w in zip(got[:3], want[:3]):
+            np.testing.assert_allclose(np.asarray(g), np.asarray(w), atol=1e-10)
+        np.testing.assert_allclose(np.asarray(got[4]), np.asarray(want[4]), atol=1e-12)
+    kd = sm.kernel_design(ds, aux, Bernoulli(), law)
+    want_type = SparseDesign if (centered and ref.kind == "gaussian") else SparseChebDesign
+    assert isinstance(kd, want_type)
+
+
+def test_sparse_continuous_fit_equals_dense():
+    """The front door on a continuous BCOO design (implicitly centered) reaches the dense
+    fit of the same matrix (eagerly centered): the Chebyshev collapse on both, the exact
+    sparse CF factor against the dense Chebyshev factor (within `cheb_tol`)."""
+    rng = np.random.default_rng(13)
+    n, p = 400, 30
+    B = (rng.uniform(size=(n, p)) < 0.15) * (1.0 + rng.exponential(size=(n, p)))
+    beta = np.zeros(p)
+    beta[[3, 7]] = [1.0, -1.2]
+    y = (rng.uniform(size=n) < 1 / (1 + np.exp(-(B @ beta - 0.5)))).astype(float)
+    kw = {"L": 3, "max_iter": 60, "tol": 1e-7, "method": "cf_cavi_spectral"}
+    dense = fit_glm_susie(jnp.asarray(B), y, **kw)
+    sparse = fit_glm_susie(jsparse.BCOO.fromdense(jnp.asarray(B)), y, **kw)
+
+    def flm(st):
+        return np.stack([np.asarray(e.feature_log_marginal) for e in st.single_effects])
+
+    np.testing.assert_allclose(flm(sparse), flm(dense), atol=1e-6)
+    np.testing.assert_allclose(np.asarray(sparse.pip), np.asarray(dense.pip), atol=1e-7)
+    assert sparse.pip[3] > 0.9 and sparse.pip[7] > 0.9
 
 
 @pytest.mark.parametrize("ref", REFS, ids=REF_IDS)
@@ -805,9 +899,6 @@ def test_fit_matches_reference_with_model_extras(extra):
 def test_front_door_guards():
     rng = np.random.default_rng(6)
     B, y = _sparse_logit(rng, 120, 10)
-    with pytest.raises(ValueError, match="distinct values"):
-        fit_glm_susie(jsparse.BCOO.fromdense(jnp.asarray(B * rng.normal(size=B.shape))), y, L=2,
-                      method="cf_cavi_spectral")
     with pytest.raises(ValueError, match="profiled"):
         fit_glm_susie(B, y, L=2, method="cf_cavi_spectral", intercept="profiled")
     with pytest.raises(ValueError, match="gaussian"):

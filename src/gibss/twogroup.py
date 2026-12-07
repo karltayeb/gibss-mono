@@ -107,7 +107,6 @@ __all__ = [
     "OffsetLaw",
     "expect_sigmoid",
     "expect_marginal",
-    "check_design",
     "default_response",
     "offset_rule",
     "log_likelihood",
@@ -210,23 +209,6 @@ def _spectral(fs):
     """The fit's `CharFnSpectral` smoother, or None."""
     sm = getattr(fs.response, "smoother", None)
     return sm if isinstance(sm, CharFnSpectral) else None
-
-
-def check_design(data, response):
-    """Fail early, with the two-group alternative, when the spectral kernel cannot collapse
-    the design: a sparse X must have few distinct values per column (0/1 membership, a
-    dosage). Builds (and caches) the kernel design otherwise."""
-    sm = getattr(response, "smoother", None)
-    if not isinstance(sm, CharFnSpectral):
-        return
-    try:
-        sm.design(data.X, getattr(data, "column_center", None))
-    except ValueError as err:
-        raise ValueError(
-            f"{err} For the two-group family on a sparse continuous design, pass "
-            "response=Smoothed(TwoGroupMarginal(), GH(k)) (gIBSS-GO by quadrature), or a "
-            "dense X."
-        ) from None
 
 
 def _llr(f0, f1, data):
@@ -497,8 +479,9 @@ def initialize_state(
     """Engine state for the two-group family, warm-started by the covariate-free
     two-group EM. `response` defaults to `default_response()` (spectral CF kernel,
     Gaussian offset law); `TwoGroupMarginal()` (plug-in, GH quad over b) and
-    `Smoothed(TwoGroupMarginal(), GH(k))` (Gaussian offset by quadrature) also work, and
-    a sparse X with continuous values needs one of those two.
+    `Smoothed(TwoGroupMarginal(), GH(k))` (Gaussian offset by quadrature) also work. Any
+    design runs under the default: 0/1 or few-valued columns collapse exactly, continuous
+    ones (dense or BCOO) by the Chebyshev-in-x collapse.
     Defaults: f0 = PointMass(0) (fixed null), f1 = ash_scale_mixture(bhat, se) --
     a zero-mean scale mixture on ash's data-driven `autoselect_scales` grid, with
     EM-estimated weights (the ash-style non-null effect-size shape). `nullweight`
@@ -507,7 +490,6 @@ def initialize_state(
     f0 = PointMass() if f0 is None else f0
     f1 = ash_scale_mixture(data.bhat, data.se) if f1 is None else f1
     response = default_response() if response is None else response
-    check_design(data, response)
     p = data.X.shape[1]
     n = data.bhat.shape[0]
     kw = {

@@ -74,7 +74,11 @@ dosage matrix in 0/1/2, a categorical code) collapses the same way over its K le
 BCOO, exactly -- with the baseline level (each column's most common value; the implicit
 zero of a BCOO) as the complement and the reference's anchor. A dense continuous design
 collapses after interpolating `h` in x at Chebyshev nodes of each column's range
-(`ChebDesign`), or runs per entry (`DenseDesign`, O(n p ntau) per step).
+(`ChebDesign`), or runs per entry (`DenseDesign`, O(n p ntau) per step). A sparse
+continuous design collapses the same way (`SparseChebDesign`): every off-support entry
+of a column sits at one baseline value, so the Chebyshev moments split into a row total
+and a correction over the stored entries, O(N nnz) per update; its exact kernel runs per
+stored entry (`SparseDesign`, O(nnz ntau) per step).
 
 The grid ladder
 ---------------
@@ -121,6 +125,9 @@ from .response import _PROBIT_MIXTURES, Bernoulli, TwoGroupMarginal
 __all__ = [
     "CharFnSpectral",
     "ChebDesign",
+    "SparseChebDesign",
+    "SparseDesign",
+    "sparse_design",
     "DenseDesign",
     "LevelDesign",
     "MAX_LEVELS",
@@ -439,6 +446,60 @@ class ChebDesign(NamedTuple):
         return self.dense.hi
 
 
+class SparseDesign(NamedTuple):
+    """A sparse (BCOO) design with general values: column j takes `base_j` off its
+    support (0, or `-c_j` under the sparse path's implicit centering) and `vals[e]` at
+    stored entry `e` (`rows[e]`, `cols[e]`); `lo, hi` (p,) are the column ranges, the
+    baseline included. The exact kernel runs per stored entry against the baseline
+    (`_entry_prepare`, O(nnz ntau) per step); `SparseChebDesign` collapses it."""
+
+    rows: Any
+    cols: Any
+    vals: Any
+    base: Any
+    lo: Any
+    hi: Any
+
+
+class SparseChebDesign(NamedTuple):
+    """A `SparseDesign` under the Chebyshev-in-x collapse (`_cheb_prepare_sparse`): the
+    dense collapse's N levels per column, with the moments split into the baseline (one
+    row total per column) and a correction over the stored entries."""
+
+    sparse: SparseDesign
+    theta: Any
+
+    @property
+    def lo(self):
+        return self.sparse.lo
+
+    @property
+    def hi(self):
+        return self.sparse.hi
+
+
+def sparse_design(X, colmean=None):
+    """The `SparseDesign` of a BCOO `X` (duplicates summed, stored zeros dropped);
+    `colmean` (p,) centers it implicitly. Built once per fit with NumPy."""
+    X = jsparse.bcoo_sum_duplicates(X)
+    n, p = X.shape
+    data = np.asarray(X.data, dtype=float)
+    idx = np.asarray(X.indices)
+    keep = data != 0.0
+    data, idx = data[keep], idx[keep]
+    rows, cols = idx[:, 0], idx[:, 1]
+    c = np.zeros(p) if colmean is None else np.asarray(colmean, dtype=float)
+    base = -c
+    vals = data - c[cols]
+    lo, hi = base.copy(), base.copy()
+    np.minimum.at(lo, cols, vals)
+    np.maximum.at(hi, cols, vals)
+    return SparseDesign(
+        jnp.asarray(rows), jnp.asarray(cols), jnp.asarray(vals), jnp.asarray(base),
+        jnp.asarray(lo), jnp.asarray(hi),
+    )
+
+
 def dense_design(X, block_elems=1 << 18):
     """Block a dense `X` (n, p) so each block holds about `block_elems` entries. The
     kernel's working set is a few complex arrays of one block's size; 2^18 entries (4 MB
@@ -454,9 +515,13 @@ def dense_design(X, block_elems=1 << 18):
     return DenseDesign(Xb, Xr, jnp.min(X, axis=0), jnp.max(X, axis=0))
 
 
-def cheb_design(dense, N):
-    """The N-node Chebyshev collapse of a `DenseDesign` (Chebyshev-Gauss nodes)."""
-    return ChebDesign(dense, jnp.pi * (jnp.arange(N) + 0.5) / N)
+def cheb_design(design, N):
+    """The N-node Chebyshev collapse (Chebyshev-Gauss nodes) of a `DenseDesign` or a
+    `SparseDesign`."""
+    theta = jnp.pi * (jnp.arange(N) + 0.5) / N
+    if isinstance(design, SparseDesign):
+        return SparseChebDesign(design, theta)
+    return ChebDesign(design, theta)
 
 
 def _cheb_matrix(theta):
@@ -723,6 +788,16 @@ def _closed_prepare(ref, design, aux, offset, rows):
             a, b = a[c], b[c]
         else:
             a, b = _factor_ab(ref, design.levels[design.lvl, c], design.levels[0][c])
+        k = len(shifted)
+        return SupportClosed(
+            jnp.tile(c, k), jnp.concatenate([sr[r] for sr, _ in shifted]),
+            jnp.concatenate([z[r] for _, z in shifted]), jnp.tile(aux.V[r], k),
+            jnp.tile(a, k), jnp.tile(b, k),
+        )
+    if isinstance(design, (SparseDesign, SparseChebDesign)):
+        sd = design.sparse if isinstance(design, SparseChebDesign) else design
+        r, c = sd.rows, sd.cols
+        a, b = _factor_ab(ref, sd.vals, sd.base[c])
         k = len(shifted)
         return SupportClosed(
             jnp.tile(c, k), jnp.concatenate([sr[r] for sr, _ in shifted]),
@@ -996,6 +1071,161 @@ def _cheb_prepare(ref, design, aux, offset, base):
     return pre, ytil
 
 
+def _row_matrix(ref, aux, offset, base):
+    """`(Wri, W, Z, y, rows)`: the real row matrix `[Re W, Im W, (Re Z, Im Z), s, s eta,
+    s V]` (n, c) the collapses reduce, and its pieces."""
+    W, y, rows, mult = _row_weights(aux, offset, base)
+    Z = _ref_weights(ref, aux, offset, mult)
+    cols = [jnp.real(W), jnp.imag(W)]
+    if Z is not None:
+        cols += [jnp.real(Z), jnp.imag(Z)]
+    cols.append(jnp.stack([rows.s, rows.se, rows.s * aux.V], axis=1))
+    return jnp.concatenate(cols, axis=1), W, Z, y, rows
+
+
+def _split_channels(Nq, ntau, has_z):
+    """`(S, Zs, ng, eg, vg)` from the reduced row matrix (..., c)."""
+    S = Nq[..., :ntau] + 1j * Nq[..., ntau : 2 * ntau]
+    off = 2 * ntau
+    if has_z:
+        Zs = Nq[..., off : off + ntau] + 1j * Nq[..., off + ntau : off + 2 * ntau]
+        off += 2 * ntau
+    else:
+        Zs = S
+    return S, Zs, Nq[..., off], Nq[..., off + 1], Nq[..., off + 2]
+
+
+def _sparse_ytil(sd, y):
+    """`sum_i y_i xt_ij` on a `SparseDesign`: the baseline times `sum y` plus the stored
+    entries' jumps."""
+    p = sd.lo.shape[0]
+    jump = segment_sum(y[sd.rows] * (sd.vals - sd.base[sd.cols]), sd.cols, num_segments=p)
+    return sd.base * jnp.sum(y) + jump
+
+
+def _cheb_prepare_sparse(ref, design, aux, offset, base):
+    """The Chebyshev-in-x collapse of a `SparseDesign`. As `_cheb_prepare`, `N = C^T M`
+    with `M_r = T_r(Xhat)^T Wri`, but every off-support entry of column j sits at the
+    baseline `xhat_j(base_j)`, so
+
+        M_r,j = T_r(xb_j) sum_i Wri_i + sum_{e in supp j} [T_r(xhat_e) - T_r(xb_j)] Wri_{r_e},
+
+    one row total and one SpMM over the stored entries per degree: O(N nnz c), no dense
+    fill. The reference is anchored at the baseline (`ell = base`), so its closed form runs
+    over the stored entries only (`SupportClosed`), as on a `LevelDesign`."""
+    sd = design.sparse
+    ntau = aux.phi.shape[1]
+    n = aux.phi.shape[0]
+    N = design.theta.shape[0]
+    p = sd.lo.shape[0]
+    Wri, _, Z, y, rows = _row_matrix(ref, aux, offset, base)
+    tot = jnp.sum(Wri, axis=0)  # (c,)
+    mid, half = _mid_half(sd)
+    xe = (sd.vals - mid[sd.cols]) / half[sd.cols]
+    xb = (sd.base - mid) / half
+    idx = jnp.stack([sd.rows, sd.cols], axis=1)
+
+    def moment(Te, Tb):  # (p, c)
+        D = jsparse.BCOO((Te - Tb[sd.cols], idx), shape=(n, p))
+        return Tb[:, None] * tot[None, :] + (Wri.T @ D).T
+
+    def step(c, _):
+        e0, e1, b0, b1 = c
+        e2, b2 = 2.0 * xe * e1 - e0, 2.0 * xb * b1 - b0
+        return (e1, e2, b1, b2), moment(e2, b2)
+
+    one_e, one_b = jnp.ones_like(xe), jnp.ones_like(xb)
+    M0 = moment(one_e, one_b)
+    M1 = moment(xe, xb)
+    _, Ms = jax.lax.scan(step, (one_e, xe, one_b, xb), None, length=max(N - 2, 0))
+    M = jnp.concatenate([M0[None], M1[None], Ms])[:N]  # (N, p, c)
+    Nq = jnp.einsum("rq,rjc->qjc", _cheb_matrix(design.theta), M)
+    S, Zs, ng, eg, vg = _split_channels(Nq, ntau, Z is not None)
+    u = mid[None, :] + half[None, :] * jnp.cos(design.theta)[:, None]  # (N, p)
+    pre = LevelPre(u, S, Zs, ng, eg, vg, sd.base,
+                   _closed_prepare(ref, design, aux, offset, rows))
+    return pre, _sparse_ytil(sd, y)
+
+
+class SparseEntryPre(NamedTuple):
+    """A `SparseDesign`'s per-update data for the exact kernel: the baseline as a
+    one-level `LevelPre` over EVERY row (column j at `base_j`), the row weights `W`, `Z`
+    (n, ntau; `Z` None for the null reference) and moments `(s, s eta, s V)` (n,) the
+    stored entries gather, and the reference's closed form over the stored entries."""
+
+    level: Any
+    W: Any
+    Z: Any
+    mom: Any
+
+
+def _entry_prepare(ref, design, aux, offset, base):
+    """The exact kernel on a `SparseDesign`: every row at the baseline (one level, the
+    row totals), plus, per stored entry, its row moved from the baseline to its value
+    (`_entry_sums`)."""
+    ntau = aux.phi.shape[1]
+    p = design.lo.shape[0]
+    Wri, W, Z, y, rows = _row_matrix(ref, aux, offset, base)
+    tot = jnp.broadcast_to(jnp.sum(Wri, axis=0), (1, p, Wri.shape[1]))
+    S, Zs, ng, eg, vg = _split_channels(tot, ntau, Z is not None)
+    level = LevelPre(design.base[None, :], S, Zs, ng, eg, vg, design.base,
+                     _closed_prepare(ref, design, aux, offset, rows))
+    mom = (rows.s, rows.se, rows.s * aux.V)
+    return SparseEntryPre(level, W, Z, mom), _sparse_ytil(design, y)
+
+
+def _entry_sums(ref, design, pre, aux, m, s, chunk_elems=1 << 20):
+    """The trapezoid sums of a `SparseDesign`, exactly: the baseline level over every row
+    (`_level_sums`), plus per stored entry `f(x_e) - f(base_j)`, `f(u)` one row's level
+    term at `u` (its trapezoid channels, reference factor and t = 0 edge), summed into
+    its column. Chunked over the entries (`chunk_elems` entries x nodes per chunk)."""
+    trap, lim, aff = _level_sums(ref, pre.level, aux, m, s)
+    cv, c1, c2 = _weights(aux.tau, aux.wq, aux.psi)
+    t = aux.tau[None, :]
+    ntau = aux.tau.shape[0]
+    p = m.shape[0]
+    nnz = design.rows.shape[0]
+    size = max(1, min(nnz, chunk_elems // ntau))
+    nch = -(-nnz // size)
+    pad = nch * size - nnz
+    r = jnp.pad(design.rows, (0, pad)).reshape(nch, size)
+    c = jnp.pad(design.cols, (0, pad)).reshape(nch, size)
+    u = jnp.pad(design.vals, (0, pad)).reshape(nch, size)
+    live = jnp.pad(jnp.ones(nnz), (0, pad)).reshape(nch, size)
+    s_r, se_r, sv_r = pre.mom
+
+    def level_term(uu, ell, W, Z, mm, ss, ng, eg, vg):
+        u1 = uu[:, None]
+        P = jnp.exp(1j * t * u1 * mm[:, None] - 0.5 * t**2 * u1**2 * ss[:, None] ** 2)
+        PW = P * W
+        tr = _channels(u1, u1 * u1, ss[:, None], t, jnp.real(PW), jnp.imag(PW), cv, c1, c2, 1)
+        a, b = _factor_ab(ref, u1, ell[:, None])
+        Zr = W if Z is None else Z
+        Q = jnp.exp(1j * t * a * mm[:, None] - 0.5 * t**2 * b * ss[:, None] ** 2)
+        QZ = Q * Zr
+        tr = tr - _channels(a, b, ss[:, None], t, jnp.real(QZ), jnp.imag(QZ), cv, c1, c2, 1)
+        li, af = _edge_level(ref, uu, a[:, 0], b[:, 0], ng, eg, vg, mm, ss)
+        return tr, li, af
+
+    def body(acc, xs):
+        rr, cc, ue, lv = xs
+        W = pre.W[rr]
+        Z = None if pre.Z is None else pre.Z[rr]
+        mm, ss, ub, ell = m[cc], s[cc], design.base[cc], design.base[cc]
+        ng, eg, vg = s_r[rr] * lv, se_r[rr] * lv, sv_r[rr] * lv
+        ue = jnp.where(lv > 0, ue, ub)  # padding sits at the baseline: no contribution
+        hi = level_term(ue, ell, W, Z, mm, ss, ng, eg, vg)
+        lo = level_term(ub, ell, W, Z, mm, ss, ng, eg, vg)
+        out = tuple(
+            a_ + segment_sum((h - l_).T, cc, num_segments=p).T
+            for a_, h, l_ in zip(acc, hi, lo)
+        )
+        return out, None
+
+    (trap, lim, aff), _ = jax.lax.scan(body, (trap, lim, aff), (r, c, u, live))
+    return trap, lim, aff
+
+
 @partial(jax.jit, static_argnames=("ref", "base"))
 def _prepare(ref, design, aux, offset, base):
     """Everything the kernel's Newton loop reads that does not depend on `(m, s)`:
@@ -1004,6 +1234,10 @@ def _prepare(ref, design, aux, offset, base):
         return _dense_prepare(ref, design, aux, offset, base)
     if isinstance(design, ChebDesign):
         return _cheb_prepare(ref, design, aux, offset, base)
+    if isinstance(design, SparseChebDesign):
+        return _cheb_prepare_sparse(ref, design, aux, offset, base)
+    if isinstance(design, SparseDesign):
+        return _entry_prepare(ref, design, aux, offset, base)
     if isinstance(design, LevelDesign):
         return _collapse_levels(ref, design, aux, offset, base)
     return _collapse(ref, design, aux, offset, base)
@@ -1098,6 +1332,9 @@ def _spectral_terms(ref, design, aux, pre, m, s):
     reference and design."""
     if isinstance(pre, EntryPre):
         trap, lim, aff = _dense_sums(ref, design, aux, pre, m, s)
+    elif isinstance(pre, SparseEntryPre):
+        trap, lim, aff = _entry_sums(ref, design, pre, aux, m, s)
+        return _finish(trap, lim, aff, aux.wq[0]) + _closed_terms(ref, pre.level.closed, m, s)
     else:
         trap, lim, aff = _level_sums(ref, pre, aux, m, s)
     return _finish(trap, lim, aff, aux.wq[0]) + _closed_terms(ref, pre.closed, m, s)
@@ -1112,6 +1349,12 @@ def _coarsen(aux, pre):
     if isinstance(pre, EntryPre):
         pre_c = pre._replace(
             WT=pre.WT[::2], ZT=None if pre.ZT is None else pre.ZT[::2], sum_re=pre.sum_re[::2]
+        )
+    elif isinstance(pre, SparseEntryPre):
+        lv = pre.level
+        pre_c = pre._replace(
+            level=lv._replace(S=lv.S[..., ::2], Z=lv.Z[..., ::2]), W=pre.W[:, ::2],
+            Z=None if pre.Z is None else pre.Z[:, ::2],
         )
     else:
         pre_c = pre._replace(S=pre.S[..., ::2], Z=pre.Z[..., ::2])
@@ -1521,9 +1764,10 @@ class CharFnSpectral(CharFnOffset):
     reference: str = "null"  # "null" | "plugin" | "gaussian"
     mixture_order: int = 8  # probit-mixture order of the gaussian reference's cumulant
     alias_tol: float = 1e-8
-    # dense non-two-level X: "chebyshev" (interpolate h in x at N nodes per column, N
-    # from CHEB_LADDER by `cheb_tol`; past the ladder, the exact kernel) | "exact" (per
-    # entry, O(n p ntau) per Newton step)
+    # X that does not collapse (continuous values; dense or BCOO): "chebyshev"
+    # (interpolate h in x at N nodes per column, N from CHEB_LADDER by `cheb_tol`; past
+    # the ladder, the exact kernel) | "exact" (per entry: O(n p ntau) per Newton step
+    # dense, O(nnz ntau) sparse)
     dense_kernel: str = "chebyshev"
     cheb_tol: float = 1e-8
     _mark: _ReachMark = field(
@@ -1561,8 +1805,8 @@ class CharFnSpectral(CharFnOffset):
     def design(self, X, colmean=None):
         """Cached kernel design for `X`: the two-level split when every column takes at
         most two values, the level collapse when at most `MAX_LEVELS` (both exact, the
-        collapsed kernel), else, for a dense `X`, the per-entry `DenseDesign`. A sparse `X`
-        must collapse (at most `MAX_LEVELS - 1` distinct stored values)."""
+        collapsed kernel), else the per-entry `DenseDesign` (dense) or `SparseDesign`
+        (BCOO); `kernel_design` picks their Chebyshev collapse per update."""
         key = (id(X), None if colmean is None else id(colmean))
         hit = self._designs.get(key)
         if hit is not None and hit[0] is X:
@@ -1571,14 +1815,7 @@ class CharFnSpectral(CharFnOffset):
         if d is None:
             d = level_design(X, colmean)
         if d is None:
-            if isinstance(X, jsparse.BCOO):
-                raise ValueError(
-                    "offset_integration='cf_spectral' on a sparse design needs columns with "
-                    f"at most {MAX_LEVELS} distinct values (0/1 set membership, a 0/1/2 "
-                    "dosage, a code); pass a dense X for continuous values, or use "
-                    "method='cf_cavi'."
-                )
-            d = dense_design(X)
+            d = sparse_design(X, colmean) if isinstance(X, jsparse.BCOO) else dense_design(X)
         self._designs[key] = (X, d)
         return d
 
@@ -1712,15 +1949,21 @@ class CharFnSpectral(CharFnOffset):
 
     def kernel_design(self, design, aux, base, law, floor=None):
         """The design the kernel runs on for this update: `design` itself, except that a
-        `DenseDesign` under `dense_kernel="chebyshev"` gets the smallest ladder N (at
-        least `floor`'s) whose estimated collapse error at `law = (m, v)` is within
-        `cheb_tol` (`cheb_error`, O(N p ntau) per rung), or stays exact past the ladder.
+        `DenseDesign` or `SparseDesign` under `dense_kernel="chebyshev"` gets the smallest
+        ladder N (at least `floor`'s) whose estimated collapse error at `law = (m, v)` is
+        within `cheb_tol` (`cheb_error`, O(N p ntau) per rung), or stays exact past the
+        ladder (and, sparse and centered, under the Gaussian reference).
         The engine calls it again at the solved `(m, v)`; the same design back means
         the solve stands."""
-        if not isinstance(design, DenseDesign) or self.dense_kernel == "exact":
+        if not isinstance(design, (DenseDesign, SparseDesign)) or self.dense_kernel == "exact":
             return design
-        if isinstance(floor, DenseDesign):
+        if isinstance(floor, (DenseDesign, SparseDesign)):
             return floor
+        if (isinstance(design, SparseDesign) and self.ref.kind == "gaussian"
+                and bool(jnp.any(design.base != 0.0))):
+            # the Gaussian reference anchored at a nonzero baseline floors b = u^2 - ell^2
+            # at 0 (`_factor_ab`): a kink in x the interpolant cannot resolve
+            return design
         m, v = (jnp.asarray(a, dtype=jnp.float64) for a in law)
         s = jnp.sqrt(v)
         n = aux.phi.shape[0]

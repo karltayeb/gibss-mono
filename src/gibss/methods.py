@@ -130,8 +130,8 @@ _SMOOTHERS = {
         M=cfg["compress_degree"], order=cfg["mixture_order"]
     ),
     # cf_spectral: the same CAVI in Q2 with the effect b folded into the CF, so the effect
-    # update is one Fourier sum per column (logistic only; sparse X must take at most
-    # cf_spectral.MAX_LEVELS distinct values per column: 0/1 membership, a 0/1/2 dosage).
+    # update is one Fourier sum per column (logistic only; few-valued columns collapse
+    # exactly, continuous ones, dense or BCOO, by the Chebyshev-in-x collapse).
     # `spectral_reference` picks the Fourier residual's reference law (null / plugin /
     # gaussian; the gaussian one runs under the order-`mixture_order` probit mixture).
     "cf_spectral": lambda cfg: CharFnSpectral(

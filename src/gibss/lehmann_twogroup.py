@@ -187,7 +187,6 @@ def initialize_state(data, L=1, theta=1.0, pi=0.1, response=None,
     if not 0.0 < pi < 1.0:
         raise ValueError(f"pi (the fraction of non-null genes) must be in (0, 1); got {pi}")
     response = twogroup.default_response() if response is None else response
-    twogroup.check_design(data, response)
     n = data.grouped.bin_of.shape[0]
     p = data.X.shape[1]
     b0 = float(np.log(pi) - np.log1p(-pi))
