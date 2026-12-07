@@ -1660,9 +1660,12 @@ class CharFnSpectral(CharFnOffset):
                              * ghat(t) dt,
 
         the z-derivative of the module identity (`ghat` the logistic kernel). Returns
-        `(phi, tau, w1, zmax)`: the CF on the grid, the trapezoid weights `wq ghat / t`
-        (0 at t = 0, where the integrand vanishes), and the half-range beyond which the
-        residual is below `e^{-decay}` and `sigma(z)` is returned instead.
+        `(phi, tau, w1, zmax, cv, edge)`: the CF on the grid, the trapezoid weights `wq
+        ghat / t` (0 at t = 0, where the integrand vanishes), and the half-range beyond
+        which the residual is below `e^{-decay}` and `sigma(z)` is returned instead; and
+        for the cumulant itself, `E A(z + o) - A(z) = (1/pi) INT Re[e^{itz}(1 - phi)] /
+        t^2 ghat dt` (the module identity against the same reference), the weights `wq
+        ghat / t^2` (0 at t = 0) and the t = 0 node's limit `wq_0 V_i / 2` (n,).
 
         The residual decays like `e^{-(|z| - R)}` outside the offset's reach `R` (every
         effect's largest shift, twice for the centering, plus `kappa` sd), so `zmax = R +
@@ -1682,10 +1685,10 @@ class CharFnSpectral(CharFnOffset):
         Tmax = ref.tail_Tmax(self.tol)
         ntau = ladder_ntau(math.ceil(2.2 * zmax * Tmax / (2.0 * math.pi)) + 1)
         tau, wq, psi = ref.grid(Tmax, ntau)
-        phi, _ = self.mixture_cf(Bernoulli(), jnp.zeros(n), X, effects, design, tau, wq,
+        phi, V = self.mixture_cf(Bernoulli(), jnp.zeros(n), X, effects, design, tau, wq,
                                  psi, offset_var=offset_var, colmean=colmean)
-        _, w1, _ = _weights(tau, wq, psi)
-        return phi, tau, w1, zmax
+        cv, w1, _ = _weights(tau, wq, psi)
+        return phi, tau, w1, zmax, cv, 0.5 * wq[0] * V
 
     def _cheb_factor_fn(self, design, base, y, tau, wq, psi):
         """The factor builder for `offset_cf` on a dense design: the smallest ladder N

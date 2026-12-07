@@ -299,22 +299,26 @@ def test_gaussian_offset_law_matches_moment_matched_gaussian(layout):
 
 @pytest.mark.parametrize("layout", LAYOUTS)
 def test_sigmoid_law_matches_enumerated_mixture(layout):
-    """`sigmoid_law`: E sigma(z + o) under the exact product-mixture offset law (+ N(0,
-    OV)) by the CF identity against the point-mass reference, at rows inside the window
-    and far outside it (where sigma(z) is returned)."""
-    from gibss.twogroup import OffsetLaw, expect_sigmoid
+    """`sigmoid_law`: E sigma(z + o) and the two-group marginal E[A(z + o + llr) - A(z
+    + o)] under the exact product-mixture offset law (+ N(0, OV)) by the CF identity
+    against the point-mass reference, at rows inside the window and far outside it."""
+    from gibss.twogroup import OffsetLaw, expect_marginal, expect_sigmoid
 
     rng = np.random.default_rng(4)
     X, colmean, Xt, others, _ = _problem(rng, layout)
     n = Xt.shape[0]
     sm = CharFnSpectral()
-    phi, tau, w1, zmax = sm.sigmoid_law(
+    phi, tau, w1, zmax, cv, edge = sm.sigmoid_law(
         X, [tuple(jnp.asarray(t) for t in e) for e in others], sm.design(X, colmean),
         offset_var=OV, colmean=colmean)
     z = np.r_[np.linspace(-9.0, 9.0, n - 3), 35.0, -60.0, 500.0]
-    got = np.asarray(expect_sigmoid(OffsetLaw(phi=phi, tau=tau, w1=w1, zmax=zmax), jnp.asarray(z)))
+    law = OffsetLaw(phi=phi, tau=tau, w1=w1, zmax=zmax, cv=cv, edge=edge)
+    got = np.asarray(expect_sigmoid(law, jnp.asarray(z)))
+    llr = rng.normal(0.0, 3.0, size=n)
+    got_m = np.asarray(expect_marginal(law, jnp.asarray(z), jnp.asarray(llr)))
     mean = sum(Xt @ (a * mu) for a, mu, _ in others)
     want = np.zeros(n)
+    want_m = np.zeros(n)
     for combo in itertools.product(*[range(Xt.shape[1]) for _ in others]):
         w, cm, cv = 1.0, np.zeros(n), np.full(n, OV)
         for (a, mu, var), j in zip(others, combo):
@@ -323,7 +327,10 @@ def test_sigmoid_law_matches_enumerated_mixture(layout):
             cv = cv + Xt[:, j] ** 2 * var[j]
         zz = (z - mean + cm)[:, None] + np.sqrt(2.0 * cv)[:, None] * GH_NODES
         want += w * ((1.0 / (1.0 + np.exp(-zz))) @ GH_W)
+        ell = np.logaddexp(0.0, zz + llr[:, None]) - np.logaddexp(0.0, zz)
+        want_m += w * (ell @ GH_W)
     np.testing.assert_allclose(got, want, atol=1e-11)
+    np.testing.assert_allclose(got_m, want_m, atol=1e-10)
 
 
 def test_twogroup_softplus_terms():

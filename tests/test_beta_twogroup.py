@@ -72,6 +72,26 @@ def test_recovers_gene_set_under_the_right_form(form, lam):
         np.testing.assert_allclose(s.family_state.f1.lam, lam, rtol=0.2)
 
 
+def test_nuisance_step_is_the_collapsed_elbo_em_step():
+    """Under the Gaussian offset law, the fitted f1 and b0 are stationary for the
+    collapsed ELBO: f1's exponent is the closed-form weighted MLE with weights r_i =
+    E[sigmoid(psi_i + llr_i)] (compute_Ez), not sigmoid(E psi_i + llr_i), and b0 solves
+    sum_i (r_i - E sigmoid(psi_i)) = 0 (nullweight 1: no penalty)."""
+    X, u, _ = _sim("cdf", 0.2)
+    s = bt.fit_beta_twogroup_susie(X, u, form="cdf", L=3, center=False, max_iter=200)
+    fs = s.family_state
+    r = np.asarray(twogroup.compute_Ez(s, include_intercept_var=False))
+    lam = r.sum() / -(r * np.log(u)).sum()
+    np.testing.assert_allclose(fs.f1.lam, lam, rtol=1e-5)
+    plug = 1 / (1 + np.exp(-(fs.intercept_value + np.asarray(s.total_message.mean)
+                             + np.log(lam) + (lam - 1) * np.log(u))))
+    assert np.max(np.abs(plug - r)) > 1e-3  # the plug-in weights differ here
+    law = twogroup.offset_rule(s, include_intercept_var=False)
+    rest = np.asarray(s.total_message.mean)
+    mu = np.asarray(twogroup.expect_sigmoid(law, fs.intercept_value + rest))
+    np.testing.assert_allclose(np.sum(r - mu) / len(u), 0.0, atol=1e-6)
+
+
 def _sim_mixture(n=4000, p=30, seed=5, base=0.08, b=2.0, j=5):
     """Non-null p-values from a two-component BUM: half Beta(0.03, 1), half Beta(0.4, 1)."""
     rng = np.random.default_rng(seed)

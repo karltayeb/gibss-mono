@@ -234,9 +234,12 @@ def _log_f1(spec, q, u):
 
 
 def _nuisance_objective(q, spec, u, rest, law, penalty):
-    pr = _prior(q[0], rest, law)
-    # log(1 - p + p f1) = log1p(p (f1 - 1)), stable for f1 near 1
-    ll = jnp.sum(jnp.log1p(pr * jnp.expm1(_log_f1(spec, q[1:], u))))
+    # The collapsed ELBO's b0- and f1-dependent term, sum_i E[A(psi_i + llr_i) -
+    # A(psi_i)] over the offset law (f0 uniform: llr = log f1): its f1-gradient weights
+    # each row by E[sigmoid(psi + llr)], the exact EM step. NOT log(1 + E[sigmoid(psi)]
+    # (f1 - 1)), the log of the expectation, which weights by the posterior under the
+    # averaged prior and agrees only under the point law.
+    ll = jnp.sum(twogroup.expect_marginal(law, q[0] + rest, _log_f1(spec, q[1:], u)))
     return ll + penalty * jax.nn.log_sigmoid(-q[0])
 
 

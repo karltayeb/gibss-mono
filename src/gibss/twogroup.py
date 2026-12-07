@@ -106,6 +106,7 @@ __all__ = [
     "compute_Ez",
     "OffsetLaw",
     "expect_sigmoid",
+    "expect_marginal",
     "check_design",
     "default_response",
     "offset_rule",
@@ -273,6 +274,8 @@ class OffsetLaw(NamedTuple):
     tau: Any = None
     w1: Any = None
     zmax: Any = None
+    cv: Any = None
+    edge: Any = None
 
 
 def expect_sigmoid(law, z):
@@ -284,6 +287,29 @@ def expect_sigmoid(law, z):
     phase = jnp.exp(1j * law.tau[None, :] * zc[:, None])
     resid = (jnp.imag(phase * (law.phi - 1.0)) @ law.w1) / jnp.pi
     return jax.nn.sigmoid(z) + jnp.where(jnp.abs(z) <= law.zmax, resid, 0.0)
+
+
+def expect_marginal(law, z, llr):
+    """`E[A(z_i + o_i + llr_i) - A(z_i + o_i)]` per row under `law`: the two-group
+    marginal log-likelihood (log f0 dropped) averaged over the offset, the term of the
+    collapsed ELBO the nuisance parameters (b0, f1) enter. Its llr-derivative is
+    `expect_sigmoid(law, z + llr)`, so maximizing it over f1 is the EM step with weights
+    E[sigmoid(psi + llr)] (not sigmoid(E psi + llr), the mean-field step). CF form: the
+    cumulant's residual `E A(c + o) - A(c)` at `c = z + llr` and at `c = z`, each zero
+    beyond the window."""
+    z = jnp.asarray(z)
+    llr = jnp.asarray(llr)
+    if law.phi is None:
+        zz = z + law.sd * law.nodes
+        return jnp.sum(law.wts * (jax.nn.softplus(zz + llr) - jax.nn.softplus(zz)), axis=0)
+
+    def resid(c):
+        cc = jnp.clip(c, -law.zmax, law.zmax)
+        phase = jnp.exp(1j * law.tau[None, :] * cc[:, None])
+        r = ((jnp.real(phase * (1.0 - law.phi)) @ law.cv) + law.edge) / jnp.pi
+        return jnp.where(jnp.abs(c) <= law.zmax, r, 0.0)
+
+    return (jax.nn.softplus(z + llr) - jax.nn.softplus(z)) + resid(z + llr) - resid(z)
 
 
 def offset_rule(state, include_intercept_var=True, data=None):
@@ -306,9 +332,9 @@ def offset_rule(state, include_intercept_var=True, data=None):
         colmean = getattr(data, "column_center", None)
         effects = [(e.alpha, e.mu, e.var) for e in state.single_effects]
         ov = glm._nuisance_var(fs) if include_intercept_var else 0.0
-        phi, tau, w1, zmax = sm.sigmoid_law(
+        phi, tau, w1, zmax, cv, edge = sm.sigmoid_law(
             data.X, effects, sm.design(data.X, colmean), offset_var=ov, colmean=colmean)
-        return OffsetLaw(phi=phi, tau=tau, w1=w1, zmax=zmax)
+        return OffsetLaw(phi=phi, tau=tau, w1=w1, zmax=zmax, cv=cv, edge=edge)
     ov = glm._offset_var(state, include_intercept_var)
     order = fs.quadrature_order if sm is not None else getattr(
         fs.response.smoother, "order", fs.quadrature_order)
