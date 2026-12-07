@@ -206,17 +206,16 @@ def _phi_of(lam, form):
     return float(np.log(lam) - np.log1p(-lam))
 
 
-def _offset_rule(data, state, b0_free):
-    """`(rest, law)` for the prior p_i(b0) = E sigmoid(b0 + rest_i + o_i): `law` the fit's
-    offset law (`twogroup.offset_rule`; the intercept's own variance excluded when b0 is
-    free)."""
+def _offset_rule(data, state):
+    """`(rest, law)`: the offset mean without b0, and the fit's offset law of the effects
+    (`twogroup.offset_rule`) without the intercept's own spread, which the objective adds
+    for q(b0) (`twogroup.law_plus`; the CF grid leaves room for it)."""
     fs = state.family_state
     rest = jnp.asarray(fs.glm_offset + jnp.asarray(state.total_message.mean), dtype=float)
-    return rest, twogroup.offset_rule(state, include_intercept_var=not b0_free, data=data)
-
-
-def _prior(b0, rest, law):
-    return twogroup.expect_sigmoid(law, b0 + rest)
+    rest = jnp.broadcast_to(rest, (data.bhat.shape[0],))
+    law = twogroup.offset_rule(state, include_intercept_var=False, data=data,
+                               reach_var=float(fs.intercept_prior_variance))
+    return rest, law
 
 
 def _log_f1(spec, q, u):
@@ -233,14 +232,14 @@ def _log_f1(spec, q, u):
     return jax.nn.logsumexp(jax.nn.log_softmax(q)[None, :] + comps, axis=1)
 
 
-def _nuisance_objective(q, spec, u, rest, law, penalty):
-    # The collapsed ELBO's b0- and f1-dependent term, sum_i E[A(psi_i + llr_i) -
-    # A(psi_i)] over the offset law (f0 uniform: llr = log f1): its f1-gradient weights
-    # each row by E[sigmoid(psi + llr)], the exact EM step. NOT log(1 + E[sigmoid(psi)]
-    # (f1 - 1)), the log of the expectation, which weights by the posterior under the
-    # averaged prior and agrees only under the point law.
-    ll = jnp.sum(twogroup.expect_marginal(law, q[0] + rest, _log_f1(spec, q[1:], u)))
-    return ll + penalty * jax.nn.log_sigmoid(-q[0])
+def _nuisance_objective(q, spec, u, rest, law, penalty, tau):
+    # The collapsed ELBO's terms in q(b0) = N(q[0], e^{q[1]}) and the f1 parameters q[2:]
+    # (`twogroup.intercept_objective`; f0 uniform: llr = log f1): sum_i E[A(psi_i + llr_i)
+    # - A(psi_i)] over the offset law and q(b0), whose f1-gradient weights each row by
+    # E[sigmoid(psi + llr)], the exact EM step (NOT log(1 + E[sigmoid(psi)] (f1 - 1)), the
+    # log of the expectation); the nullweight penalty; minus KL(q(b0) || N(0, tau)).
+    return twogroup.intercept_objective(
+        q[0], jnp.exp(q[1]), rest, law, _log_f1(spec, q[2:], u), penalty, tau)
 
 
 _objective_value_and_grad = jax.jit(
@@ -248,7 +247,7 @@ _objective_value_and_grad = jax.jit(
 )
 
 
-def _maximize(spec, args, q0, free, max_iter=5000):
+def _maximize(spec, args, q0, free, bounds, max_iter=5000):
     """Maximize the objective over the `free` coordinates by L-BFGS on the jitted value
     and gradient. Quasi-Newton, because the objective is nearly flat along the pi-f1
     ridge and, for the mixture, in the softmax directions of vanishing weights: EM
@@ -268,32 +267,35 @@ def _maximize(spec, args, q0, free, max_iter=5000):
         return -float(v), -np.asarray(g, dtype=float)[free]
 
     r = minimize(fun, base[free], jac=True, method="L-BFGS-B",
+                 bounds=[b for b, f in zip(bounds, free) if f],
                  options={"maxiter": max_iter, "ftol": 1e-15, "gtol": 1e-9})
     x = r.x if -r.fun >= -fun(base[free])[0] else base[free]
     return full(x)
 
 
 def update_nuisance_step(data, state):
-    """Maximize the marginal over b0 and the f1 parameters (whichever are estimated) at
-    the current effects, with ashr's nullweight penalty (nullweight - 1) log pi0 on the
-    base null proportion."""
+    """Maximize the collapsed ELBO jointly over q(b0) = N(m0, v0) and the f1 parameters
+    (whichever are estimated) at the current effects, with ashr's nullweight penalty
+    (nullweight - 1) E log pi0 on the base null proportion and b0's prior N(0, tau)."""
     fs = state.family_state
     f1 = fs.f1
-    free = [bool(fs.estimate_intercept), *f1._free()]
+    est = bool(fs.estimate_intercept)
+    free = [est, est, *f1._free()]
     if not any(free):
         return state
-    rest, law = _offset_rule(data, state, free[0])
-    args = (jnp.asarray(data.bhat, dtype=float), rest, law, float(fs.nullweight - 1.0))
-    q0 = np.concatenate([[float(fs.intercept_value)], f1._pack()])
-    q = _maximize(f1._spec(), args, q0, free)
-    b0 = float(q[0])
-    f1 = f1._unpack(q[1:])
-    llr = twogroup._llr(fs.f0, f1, data)
-    pr = _prior(b0, rest, law)
-    v0 = 1.0 / max(float(jnp.sum(pr * (1.0 - pr))), 1e-8)
-    new = {"f1": f1, "llr": llr}
-    if free[0]:
-        new.update(intercept_value=b0, intercept_var=v0)
+    tau = float(fs.intercept_prior_variance)
+    rest, law = _offset_rule(data, state)
+    args = (jnp.asarray(data.bhat, dtype=float), rest, law, float(fs.nullweight - 1.0), tau)
+    v_start = float(fs.intercept_var) if float(fs.intercept_var) > 0 else 1.0 / rest.shape[0]
+    q0 = np.concatenate([[float(fs.intercept_value), np.log(min(v_start, tau))], f1._pack()])
+    bounds = [(None, None), (np.log(1e-12), np.log(tau))] + [(None, None)] * (len(q0) - 2)
+    q = _maximize(f1._spec(), args, q0, free, bounds)
+    f1 = f1._unpack(q[2:])
+    new = {"f1": f1, "llr": twogroup._llr(fs.f0, f1, data)}
+    if est:
+        m0, v0 = float(q[0]), float(np.exp(q[1]))
+        kl = 0.5 * (np.log(tau / v0) + (v0 + m0 * m0) / tau - 1.0)
+        new.update(intercept_value=m0, intercept_var=v0, intercept_kl=float(kl))
     return replace(state, family_state=replace(fs, **new))
 
 

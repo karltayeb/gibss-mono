@@ -156,9 +156,11 @@ def test_dense_sparse_centered_parity(binary, response):
 
 
 def test_compute_elbo_matches_enumeration_and_rises():
-    """`compute_elbo` is the collapsed ELBO under the exact mixture law: on a tiny problem
-    it matches the enumerated product mixture (z summed out, each component's Gaussian
-    integrated by a fine trapezoid rule); along a fit it never decreases."""
+    """`compute_elbo` is the collapsed ELBO under the exact mixture law with q(b0) =
+    N(m0, v0) integrated: on a tiny problem it matches the enumerated product mixture (z
+    summed out, each component's Gaussian, b0's spread included, integrated by a fine
+    trapezoid rule), plus the nullweight penalty's expectation under q(b0) and minus
+    KL(q(b0) || N(0, tau)); along a fit it never decreases."""
     import itertools
 
     rng = np.random.default_rng(3)
@@ -174,13 +176,15 @@ def test_compute_elbo_matches_enumeration_and_rises():
     data = TG.prep_data(X, bhat=bhat, se=se)
     br = TG.compute_elbo(data, st, return_breakdown=True)
     fs = st.family_state
+    m0, v0, tau = fs.intercept_value, fs.intercept_var, fs.intercept_prior_variance
+    assert v0 > 0 and tau == 9.0
     Xt, llr = np.asarray(data.X), np.asarray(fs.llr)
-    eta0 = fs.intercept_value + np.asarray(fs.glm_offset)
+    eta0 = m0 + np.asarray(fs.glm_offset)
     t = np.linspace(-14.0, 14.0, 4001)
     w_t = np.exp(-t**2) * (t[1] - t[0]) / np.sqrt(np.pi)
     marginal = 0.0
     for combo in itertools.product(range(p), repeat=2):
-        w, m, v = 1.0, eta0 + np.zeros(n), np.zeros(n)
+        w, m, v = 1.0, eta0 + np.zeros(n), np.full(n, v0)
         for e, j in zip(st.single_effects, combo):
             w *= float(e.alpha[j])
             m = m + Xt[:, j] * float(e.mu[j])
@@ -189,8 +193,10 @@ def test_compute_elbo_matches_enumeration_and_rises():
         marginal += w * ((np.logaddexp(0, q + llr[:, None]) - np.logaddexp(0, q)) @ w_t).sum()
     base = float(np.sum(fs.f0.log_likelihood_nm(bhat, se)))
     kl = sum(float(e.kl) for e in st.single_effects)
-    prior = 2.0 * np.log(1 / (1 + np.exp(fs.intercept_value)))
-    np.testing.assert_allclose(br.elbo, marginal + base - kl + prior, atol=1e-9)
+    b = m0 + np.sqrt(2 * v0) * t
+    penalty = 2.0 * (-np.logaddexp(0, b) @ w_t)  # (nullweight - 1) E log sigmoid(-b0)
+    kl0 = 0.5 * (np.log(tau / v0) + (v0 + m0**2) / tau - 1.0)
+    np.testing.assert_allclose(br.elbo, marginal + base - kl + penalty - kl0, atol=1e-9)
     trace = [TG.compute_elbo(data, _fit(X, bhat, se, max_iter=k, **kw)) for k in range(1, 7)]
     assert np.all(np.diff(trace) > -1e-9)
 

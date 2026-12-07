@@ -39,9 +39,22 @@ def test_lehmann_beta_density_and_mstep(form, lam):
         bt.LehmannBeta(0.5 if form == "survival" else 2.0, form)
 
 
-def test_covariate_free_fit_is_the_mle():
-    """The warm start must reach the mixture MLE: plain EM crawls along the pi-lam
-    ridge (thousands of iterations), which twogroup's 20-step warm start does not."""
+def _q_b0_objective(m0, v0, logf1, tau=9.0):
+    """The covariate-free collapsed ELBO in q(b0) = N(m0, v0) (f0 uniform):
+    sum_i E log(1 - sigmoid(b0) + sigmoid(b0) f1(u_i)) - KL(q(b0) || N(0, tau)), by a
+    fine trapezoid rule over b0."""
+    t = np.linspace(-14.0, 14.0, 2001)
+    w = np.exp(-t**2) * (t[1] - t[0]) / np.sqrt(np.pi)
+    b = m0 + np.sqrt(2 * v0) * t
+    ll = np.logaddexp(-np.logaddexp(0, b)[None, :],
+                      -np.logaddexp(0, -b)[None, :] + logf1[:, None])
+    return (ll @ w).sum() - 0.5 * (np.log(tau / v0) + (v0 + m0**2) / tau - 1.0)
+
+
+def test_covariate_free_fit_is_the_vi_optimum():
+    """The warm start and the joint step reach the covariate-free optimum of the
+    collapsed ELBO in (q(b0), lam) (plain EM crawls along the pi-lam ridge for thousands
+    of iterations); checked against Nelder-Mead on an independent quadrature of it."""
     _, u, _ = _sim("survival", np.e)
     n = u.shape[0]
     s = bt.fit_beta_twogroup_susie(np.zeros((n, 1)), u, form="survival", L=1, center=False,
@@ -49,14 +62,16 @@ def test_covariate_free_fit_is_the_mle():
                                    family_state_kwargs={"estimate_prior_variance": False})
     t = np.log1p(-u)
 
-    def nll(q):
-        pi, lam = _sig(q[0]), 1 + np.exp(q[1])
-        return -np.sum(np.log(1 - pi + pi * lam * np.exp((lam - 1) * t)))
+    def neg(q):
+        lam = 1 + np.exp(q[2])
+        return -_q_b0_objective(q[0], np.exp(q[1]), np.log(lam) + (lam - 1) * t)
 
-    r = minimize(nll, [0.0, 0.0], method="Nelder-Mead",
-                 options={"xatol": 1e-10, "fatol": 1e-10, "maxiter": 5000})
-    np.testing.assert_allclose(_sig(s.family_state.intercept_value), _sig(r.x[0]), rtol=1e-4)
-    np.testing.assert_allclose(s.family_state.f1.lam, 1 + np.exp(r.x[1]), rtol=1e-4)
+    r = minimize(neg, [-1.0, np.log(1.0 / n), 0.0], method="Nelder-Mead",
+                 options={"xatol": 1e-10, "fatol": 1e-11, "maxiter": 20000})
+    fs = s.family_state
+    np.testing.assert_allclose(fs.intercept_value, r.x[0], atol=1e-4)
+    np.testing.assert_allclose(fs.intercept_var, np.exp(r.x[1]), rtol=1e-3)
+    np.testing.assert_allclose(fs.f1.lam, 1 + np.exp(r.x[2]), rtol=1e-4)
 
 
 @pytest.mark.parametrize("form,lam", [("survival", np.e), ("cdf", 0.2)])
@@ -73,23 +88,25 @@ def test_recovers_gene_set_under_the_right_form(form, lam):
 
 
 def test_nuisance_step_is_the_collapsed_elbo_em_step():
-    """Under the Gaussian offset law, the fitted f1 and b0 are stationary for the
+    """Under the Gaussian offset law, the fitted f1 and q(b0) are stationary for the
     collapsed ELBO: f1's exponent is the closed-form weighted MLE with weights r_i =
-    E[sigmoid(psi_i + llr_i)] (compute_Ez), not sigmoid(E psi_i + llr_i), and b0 solves
-    sum_i (r_i - E sigmoid(psi_i)) = 0 (nullweight 1: no penalty)."""
+    E[sigmoid(psi_i + llr_i)] (compute_Ez, q(b0)'s spread included), not sigmoid(E psi_i +
+    llr_i), and m0 solves sum_i (r_i - E sigmoid(psi_i)) = m0 / tau (nullweight 1: no
+    penalty; the prior N(0, tau))."""
     X, u, _ = _sim("cdf", 0.2)
     s = bt.fit_beta_twogroup_susie(X, u, form="cdf", L=3, center=False, max_iter=200)
     fs = s.family_state
-    r = np.asarray(twogroup.compute_Ez(s, include_intercept_var=False))
+    r = np.asarray(twogroup.compute_Ez(s))
     lam = r.sum() / -(r * np.log(u)).sum()
     np.testing.assert_allclose(fs.f1.lam, lam, rtol=1e-5)
     plug = 1 / (1 + np.exp(-(fs.intercept_value + np.asarray(s.total_message.mean)
                              + np.log(lam) + (lam - 1) * np.log(u))))
     assert np.max(np.abs(plug - r)) > 1e-3  # the plug-in weights differ here
-    law = twogroup.offset_rule(s, include_intercept_var=False)
+    law = twogroup.offset_rule(s)
     rest = np.asarray(s.total_message.mean)
     mu = np.asarray(twogroup.expect_sigmoid(law, fs.intercept_value + rest))
-    np.testing.assert_allclose(np.sum(r - mu) / len(u), 0.0, atol=1e-6)
+    np.testing.assert_allclose(np.sum(r - mu), fs.intercept_value / fs.intercept_prior_variance,
+                               atol=1e-4)
 
 
 def _sim_mixture(n=4000, p=30, seed=5, base=0.08, b=2.0, j=5):

@@ -47,16 +47,18 @@ Every approximation, named (details in `notes/twogroup rework.md`):
      llr)], averaged over the same offset law the effects use (`offset_rule`: the
      plug-in under the point law, GH over the message variance under GO, the CF
      identity E sigma(z + o) = sigma(z) + (1/pi) INT Im[e^{itz}(phi - 1)]/t ghat dt
-     under the mixture law). The intercept's M-step averages its fitted rate the same
-     way.
-  5. Intercept: one EM coordinate update per sweep, AFTER the effects. The
-     marginal saturates (-> llr as eta -> +inf), so the b0-alone objective is
-     maximized on the boundary b0 -> +inf ("everything enriched") and the
-     interior optimum is only local: the scheme is a deliberate local ascent
-     (E-step frozen at the current b0, concave logistic M-step, once per sweep,
-     effects first). `intercept="profiled"`/`"null"` are refused -- both hit the
-     same boundary mode.
-  6. Init: covariate-free two-group EB EM (f0/f1 M-steps alternating with the
+     under the mixture law), with q(b0)'s spread included.
+  5. Intercept: a variational factor q(b0) = N(m0, v0) under the prior N(0,
+     `intercept_prior_variance` = 9), updated once per sweep AFTER the effects by
+     maximizing the collapsed ELBO in (m0, log v0) (`estimate_intercept`). The
+     marginal saturates (-> llr as eta -> +inf), so without a prior the b0-alone
+     objective can be maximized on the boundary b0 -> +inf ("everything non-null",
+     when f1 can mimic f0); the prior's KL makes the optimum finite.
+     `intercept="profiled"`/`"null"` are refused (the per-feature b0 has no such
+     prior).
+  6. Convergence: a sweep that moves the collapsed ELBO (`compute_elbo`) by less
+     than `elbo_tolerance` nats ends the fit (`check_elbo_convergence_step`).
+  7. Init: covariate-free two-group EB EM (f0/f1 M-steps alternating with the
      exact no-covariate intercept M-step b0 = logit(mean Ez)), so the sweeps
      start from the classic two-group fit and add covariate moderation.
 
@@ -71,7 +73,7 @@ calibration). See `TwoGroupFamilyState.nullweight`.
 
 from __future__ import annotations
 
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from typing import Any, NamedTuple
 
 import jax
@@ -85,7 +87,6 @@ from .engine import (
     Message,
     Schedule,
     add_message_index_step,
-    check_alpha_skl_convergence_step,
     fit_ibss,
     fit_ibss_greedy,
     replace_effect_in_gibss_state,
@@ -173,6 +174,14 @@ class TwoGroupFamilyState(glm.GLMFamilyState):
     # specialized to the two-group's single null component. Conservative for
     # discovery: fewer confident enrichment calls.
     nullweight: float = 1.0
+    # q(b0) = N(m0, v0) is a variational factor under the prior N(0, intercept_prior_
+    # variance) (logit scale; sd 3 keeps the base rate in ~(0.002, 0.998) at 2 sd). The
+    # prior is what keeps b0 finite: the likelihood is bounded in b0.
+    intercept_prior_variance: float = 9.0
+    # Convergence (`check_elbo_convergence_step`): stop when a sweep moves the collapsed
+    # ELBO (`compute_elbo`) by less than `elbo_tolerance` nats.
+    elbo_tolerance: float = 1e-4
+    elbo_history: list = field(default_factory=list)
 
     def __post_init__(self):
         # explicit base call: dataclass(slots=True) recreates the class, so the
@@ -260,6 +269,8 @@ class OffsetLaw(NamedTuple):
     zmax: Any = None
     cv: Any = None
     edge: Any = None
+    w2: Any = None
+    wq0: Any = None
 
 
 def expect_sigmoid(law, z):
@@ -296,7 +307,39 @@ def expect_marginal(law, z, llr):
     return (jax.nn.softplus(z + llr) - jax.nn.softplus(z)) + resid(z + llr) - resid(z)
 
 
-def offset_rule(state, include_intercept_var=True, data=None):
+_B0_NODES, _B0_WTS = np.polynomial.hermite.hermgauss(64)
+
+
+def law_plus(law, v):
+    """`law` with an independent zero-mean `N(0, v)` added to the offset (the intercept's
+    own spread, for its update and the ELBO). GH form: the variances add; the plug-in
+    (one node) becomes a 32-node GH rule; CF form: `phi e^{-t^2 v / 2}` and the t = 0
+    limit `wq_0 (V + v) / 2`. Traceable in `v` (the CF grid was sized with headroom,
+    `sigmoid_law(reach_var=)`)."""
+    if law.phi is not None:
+        g = jnp.exp(-0.5 * v * law.tau**2)
+        return law._replace(phi=law.phi * g[None, :], edge=law.edge + 0.5 * law.wq0 * v)
+    if law.nodes.shape[0] == 1:
+        nodes, wts = np.polynomial.hermite.hermgauss(32)
+        return OffsetLaw(jnp.sqrt(2.0 * v) + 0.0 * law.sd, jnp.asarray(nodes)[:, None],
+                         jnp.asarray(wts / np.sqrt(np.pi))[:, None])
+    return law._replace(sd=jnp.sqrt(law.sd**2 + 2.0 * v))
+
+
+def intercept_objective(m0, v0, rest, law, llr, penalty, tau):
+    """The collapsed ELBO's terms in q(b0) = N(m0, v0) (and in llr, for a caller that
+    moves f1 with it): `sum_i E[A(b0 + rest_i + o_i + llr_i) - A(b0 + rest_i + o_i)]`
+    over q(b0) and the offset `law` (`law_plus`), the `nullweight` penalty `penalty E
+    log sigmoid(-b0)` (ashr's null pseudo-counts, by 64-node GH), minus KL(q(b0) || N(0,
+    tau))."""
+    ll = jnp.sum(expect_marginal(law_plus(law, v0), m0 + rest, llr))
+    b = m0 + jnp.sqrt(2.0 * v0) * jnp.asarray(_B0_NODES)
+    pen = penalty * jnp.sum(jnp.asarray(_B0_WTS / np.sqrt(np.pi)) * jax.nn.log_sigmoid(-b))
+    kl = 0.5 * (jnp.log(tau / v0) + (v0 + m0 * m0) / tau - 1.0)
+    return ll + pen - kl
+
+
+def offset_rule(state, include_intercept_var=True, data=None, reach_var=0.0):
     """The `OffsetLaw` the nuisance E-steps average the offset with, matching the effects'
     offset law: the plug-in (one node at sd = 0) for a plain response or the spectral
     point law; GH of `quadrature_order` over the message variance (plus the intercept's
@@ -316,9 +359,9 @@ def offset_rule(state, include_intercept_var=True, data=None):
         colmean = getattr(data, "column_center", None)
         effects = [(e.alpha, e.mu, e.var) for e in state.single_effects]
         ov = glm._nuisance_var(fs) if include_intercept_var else 0.0
-        phi, tau, w1, zmax, cv, edge = sm.sigmoid_law(
-            data.X, effects, sm.design(data.X, colmean), offset_var=ov, colmean=colmean)
-        return OffsetLaw(phi=phi, tau=tau, w1=w1, zmax=zmax, cv=cv, edge=edge)
+        return OffsetLaw(**sm.sigmoid_law(
+            data.X, effects, sm.design(data.X, colmean), offset_var=ov, colmean=colmean,
+            reach_var=reach_var))
     ov = glm._offset_var(state, include_intercept_var)
     order = fs.quadrature_order if sm is not None else getattr(
         fs.response.smoother, "order", fs.quadrature_order)
@@ -346,62 +389,64 @@ def update_mixture_step(data, state):
     )
 
 
+_b0_value_and_grad = jax.jit(jax.value_and_grad(
+    lambda q, rest, law, llr, penalty, tau: intercept_objective(
+        q[0], jnp.exp(q[1]), rest, law, llr, penalty, tau)))
+
+
+def maximize_lbfgs(fun_value_and_grad, q0, bounds=None, max_iter=500):
+    """Maximize a smooth objective given its jitted value-and-gradient by L-BFGS-B (the
+    starting point is kept if the optimizer does not improve on it)."""
+    from scipy.optimize import minimize
+
+    q0 = np.asarray(q0, dtype=float)
+
+    def fun(x):
+        v, g = fun_value_and_grad(jnp.asarray(x))
+        return -float(v), -np.asarray(g, dtype=float)
+
+    r = minimize(fun, q0, jac=True, method="L-BFGS-B", bounds=bounds,
+                 options={"maxiter": max_iter, "ftol": 1e-15, "gtol": 1e-9})
+    return r.x if -r.fun >= -fun(q0)[0] else q0
+
+
 def estimate_intercept(data, state):
-    """One EM coordinate update for the enrichment intercept (E-step frozen at the
-    current b0, CONCAVE logistic M-step run to convergence). Always finite: the
-    M-step is a logistic MLE on the soft label Ez in (0,1). Deliberately not
-    iterated -- each full EM step monotonically increases the marginal, whose
-    global max in b0 alone is the boundary mode b0 -> +inf; the single update per
-    sweep (after the effects have structured eta) stays at the interior fixed
-    point. Returns (b0, v0) with v0 = 1/sum w from the M-step curvature --
-    complete-data information, an UNDERestimate of the intercept's variance,
-    entering only as an O(1/n) term in the Smoothed ov.
+    """The intercept's variational factor q(b0) = N(m0, v0) under its prior N(0, tau)
+    (tau = `intercept_prior_variance`): the coordinate update of the collapsed ELBO,
+    `intercept_objective` maximized over (m0, log v0) by L-BFGS on its exact gradient,
+    with the other effects integrated under the fit's offset law and b0's own spread by
+    `law_plus`. The prior keeps the optimum finite (the likelihood is bounded in b0, so
+    without it the maximum can sit at b0 -> +inf when f1 can mimic f0). Returns `(m0, v0,
+    kl)`.
 
-    The ashr `nullweight` penalty enters here as `penalty = nullweight - 1`
-    pseudo-null observations sitting at the intercept-only base rate sigmoid(b0):
-    they add `-penalty * sigmoid(b0)` to the score, pulling b0 down (pi0 up). With
-    no effects this reproduces the classic penalized base rate
-    pi1 = sum(ez) / (n + penalty) exactly (ashr's Dirichlet null pseudo-count)."""
+    The ashr `nullweight` penalty enters as `penalty = nullweight - 1` pseudo-null
+    observations at the intercept-only base rate, `penalty E log sigmoid(-b0)`: with no
+    effects and v0 -> 0 this is the classic penalized base rate pi1 = sum(ez) / (n +
+    penalty)."""
     fs = state.family_state
-    total_mean = jnp.asarray(state.total_message.mean) + fs.glm_offset
-    # mean-field self-exclusion: the intercept's own variance stays out of its
-    # E-step (matches glm.estimate_intercept's ov handling)
-    law = offset_rule(state, include_intercept_var=False, data=data)
-    ez = expect_sigmoid(law, fs.intercept_value + total_mean + jnp.asarray(fs.llr))
-    penalty = fs.nullweight - 1.0
-
-    def mstep(s):
-        c, it = s
-        # the fitted rate under the same offset law (the expected complete-data score);
-        # the curvature below stays the plug-in's, a valid Newton direction
-        mu = expect_sigmoid(law, c + total_mean)
-        s0 = jax.nn.sigmoid(c)  # base rate of a pseudo-null observation (no effects)
-        g = jnp.sum(ez - mu) - penalty * s0
-        h = jnp.maximum(
-            jnp.sum(mu * (1.0 - mu)) + penalty * s0 * (1.0 - s0), 1e-8
-        )
-        return c + jnp.clip(g / h, -2.0, 2.0), it + 1
-
-    b0, _ = jax.lax.while_loop(
-        lambda s: s[1] < 30, mstep, (jnp.asarray(fs.intercept_value), 0)
-    )
-    mu = jax.nn.sigmoid(b0 + total_mean)
-    s0 = jax.nn.sigmoid(b0)
-    v0 = 1.0 / jnp.maximum(
-        jnp.sum(mu * (1.0 - mu)) + penalty * s0 * (1.0 - s0), 1e-8
-    )
-    return float(b0), float(v0)
+    rest = jnp.asarray(state.total_message.mean) + fs.glm_offset
+    rest = jnp.broadcast_to(jnp.asarray(rest, dtype=float), (data.bhat.shape[0],))
+    tau = float(fs.intercept_prior_variance)
+    law = offset_rule(state, include_intercept_var=False, data=data, reach_var=tau)
+    args = (rest, law, jnp.asarray(fs.llr), float(fs.nullweight - 1.0), tau)
+    v_start = float(fs.intercept_var) if float(fs.intercept_var) > 0 else 1.0 / rest.shape[0]
+    q0 = [float(fs.intercept_value), np.log(min(v_start, tau))]
+    q = maximize_lbfgs(lambda q: _b0_value_and_grad(q, *args), q0,
+                       bounds=[(None, None), (np.log(1e-12), np.log(tau))])
+    m0, v0 = float(q[0]), float(np.exp(q[1]))
+    kl = 0.5 * (np.log(tau / v0) + (v0 + m0 * m0) / tau - 1.0)
+    return m0, v0, float(kl)
 
 
 def update_intercept_step(data, state):
-    # Runs in after_sweep, NOT before the effects: at weakly structured eta the
-    # intercept objective is degenerate (see estimate_intercept / module docstring).
+    # Runs in after_sweep, after the effects have structured eta.
     fs = state.family_state
     if not fs.estimate_intercept:
         return state
-    b0, v0 = estimate_intercept(data, state)
+    b0, v0, kl = estimate_intercept(data, state)
     return replace(
-        state, family_state=replace(fs, intercept_value=b0, intercept_var=v0)
+        state,
+        family_state=replace(fs, intercept_value=b0, intercept_var=v0, intercept_kl=kl),
     )
 
 
@@ -421,15 +466,31 @@ def update_effect_index_step(data, l, state):
     return replace_effect_in_gibss_state(state, l, new_effect)
 
 
+def check_elbo_convergence_step(data, prev_state, state):
+    """Stop when a sweep changes the collapsed ELBO (`compute_elbo`, exact under every
+    offset law) by less than `elbo_tolerance` nats. The ELBO is what every update ascends
+    (the effects, b0, f0/f1, the prior variances), so it covers them all, where the
+    alpha SKL misses f0/f1, b0 and the effect sizes. Its sweep-to-sweep change is in
+    nats, the scale of a log BF, whatever n is. One CF build per sweep."""
+    del prev_state
+    fs = state.family_state
+    hist = list(fs.elbo_history) + [compute_elbo(data, state)]
+    state = replace(state, family_state=replace(fs, elbo_history=hist))
+    if len(hist) >= 2 and abs(hist[-1] - hist[-2]) < fs.elbo_tolerance:
+        return replace(state, converged=True)
+    return state
+
+
 class TwoGroupELBO(NamedTuple):
     """The additive pieces of the two-group collapsed ELBO (nats): `elbo =
-    expected_loglik - kl + log_prior_b0`; `expected_loglik` includes `sum_i log f0(y_i)`
-    (`base_measure`)."""
+    expected_loglik - kl + intercept_terms`; `expected_loglik` includes `sum_i log
+    f0(y_i)` (`base_measure`); `intercept_terms` is the nullweight penalty's expectation
+    minus KL(q(b0) || N(0, tau))."""
 
     elbo: float
     expected_loglik: float
     kl: float
-    log_prior_b0: float
+    intercept_terms: float
     base_measure: float
 
 
@@ -437,17 +498,14 @@ def compute_elbo(data, state, *, return_breakdown=False):
     """The collapsed ELBO of a fitted two-group state, z summed out exactly:
 
         F = sum_i E_q[A(psi_i + llr_i) - A(psi_i) + log f0(y_i)] - sum_l KL(q_l || g_l)
-            + (nullweight - 1) log sigmoid(-b0),
+            + (nullweight - 1) E_q log sigmoid(-b0) - KL(q(b0) || N(0, tau)),
 
-    `psi_i = b0 + glm_offset_i + sum_l x_i b_l`. Every effect is integrated under its exact
-    Gaussian-mixture law (`CharFnSpectral.sigmoid_law`, the CF identity for the cumulant,
-    `expect_marginal`), whatever law the fit used, so fits under the point, Gaussian and
-    mixture laws are scored by the same functional. b0 is a point: like f0 and f1 it is a
-    parameter the fit maximizes (`estimate_intercept`), and the ashr `nullweight` penalty
-    is its log prior. `intercept_var` (the M-step curvature) does not enter.
-
-    Exact up to the CF quadrature (1e-10 against enumeration). Returns the ELBO as a float,
-    or a `TwoGroupELBO` with `return_breakdown=True`."""
+    `psi_i = b0 + glm_offset_i + sum_l x_i b_l`, b0 ~ q(b0) = N(intercept_value,
+    intercept_var). Every effect is integrated under its exact Gaussian-mixture law and
+    b0 under q(b0) (`CharFnSpectral.sigmoid_law`, the CF identity for the cumulant),
+    whatever law the fit used, so point, Gaussian and mixture fits are scored by the same
+    functional. Exact up to the CF quadrature. Returns the ELBO as a float, or a
+    `TwoGroupELBO` with `return_breakdown=True`."""
     fs = state.family_state
     if not hasattr(fs.f0, "log_likelihood_nm"):
         raise TypeError(
@@ -460,20 +518,22 @@ def compute_elbo(data, state, *, return_breakdown=False):
     ]
     colmean = getattr(data, "column_center", None)
     sm = CharFnSpectral()
-    phi, tau, w1, zmax, cv, edge = sm.sigmoid_law(
-        data.X, effects, sm.design(data.X, colmean), colmean=colmean
-    )
-    law = OffsetLaw(phi=phi, tau=tau, w1=w1, zmax=zmax, cv=cv, edge=edge)
-    eta = fs.intercept_value + fs.glm_offset + jnp.asarray(state.total_message.mean)
-    eta = jnp.broadcast_to(jnp.asarray(eta, dtype=float), (data.bhat.shape[0],))
-    marginal = float(jnp.sum(expect_marginal(law, eta, jnp.asarray(fs.llr))))
+    law = OffsetLaw(**sm.sigmoid_law(data.X, effects, sm.design(data.X, colmean),
+                                     colmean=colmean))
+    rest = fs.glm_offset + jnp.asarray(state.total_message.mean)
+    rest = jnp.broadcast_to(jnp.asarray(rest, dtype=float), (data.bhat.shape[0],))
+    tau = float(fs.intercept_prior_variance)
+    m0, v0 = float(fs.intercept_value), float(fs.intercept_var)
+    marginal = float(jnp.sum(expect_marginal(law_plus(law, v0), m0 + rest,
+                                             jnp.asarray(fs.llr))))
+    b0_terms = float(intercept_objective(m0, v0, rest, law, jnp.asarray(fs.llr),
+                                         float(fs.nullweight - 1.0), tau)) - marginal
     base_measure = float(jnp.sum(fs.f0.log_likelihood_nm(data.bhat, data.se)))
     kl = float(sum(float(e.kl) for e in state.single_effects))
-    log_prior = float((fs.nullweight - 1.0) * jax.nn.log_sigmoid(-fs.intercept_value))
     expected = marginal + base_measure
-    elbo = expected - kl + log_prior
+    elbo = expected - kl + b0_terms
     if return_breakdown:
-        return TwoGroupELBO(elbo, expected, kl, log_prior, base_measure)
+        return TwoGroupELBO(elbo, expected, kl, b0_terms, base_measure)
     return elbo
 
 
@@ -625,6 +685,6 @@ def default_schedule() -> Schedule:
             update_intercept_step,
             update_mixture_step,
         ),
-        check_convergence=check_alpha_skl_convergence_step,
+        check_convergence=check_elbo_convergence_step,
         after_fit=(to_numpy_state_step,),
     )

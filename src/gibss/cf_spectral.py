@@ -1888,7 +1888,7 @@ class CharFnSpectral(CharFnOffset):
         return phi, V
 
     def sigmoid_law(self, X, effects, design, offset_var=0.0, colmean=None, kappa=8.0,
-                    decay=36.0):
+                    decay=36.0, reach_var=0.0):
         """The exact offset law for expectations of the logistic function, `E sigma(z_i +
         o_i)` with `o` the zero-mean offset of `effects` (+ `N(0, offset_var)`), against
         the point-mass reference:
@@ -1896,13 +1896,17 @@ class CharFnSpectral(CharFnOffset):
             E sigma(z + o) = sigma(z) + (1/pi) INT_0^inf Im[e^{itz} (phi(t) - 1)] / t
                              * ghat(t) dt,
 
-        the z-derivative of the module identity (`ghat` the logistic kernel). Returns
-        `(phi, tau, w1, zmax, cv, edge)`: the CF on the grid, the trapezoid weights `wq
-        ghat / t` (0 at t = 0, where the integrand vanishes), and the half-range beyond
-        which the residual is below `e^{-decay}` and `sigma(z)` is returned instead; and
-        for the cumulant itself, `E A(z + o) - A(z) = (1/pi) INT Re[e^{itz}(1 - phi)] /
-        t^2 ghat dt` (the module identity against the same reference), the weights `wq
-        ghat / t^2` (0 at t = 0) and the t = 0 node's limit `wq_0 V_i / 2` (n,).
+        the z-derivative of the module identity (`ghat` the logistic kernel). Returns a dict
+        (the fields of `twogroup.OffsetLaw`): the CF `phi` on the grid `tau`; the trapezoid
+        weights `w1 = wq ghat / t` (0 at t = 0, where the integrand vanishes); `zmax`, the
+        half-range beyond which the residual is below `e^{-decay}` and `sigma(z)` is
+        returned instead; for the cumulant, `E A(z + o) - A(z) = (1/pi) INT Re[e^{itz}(1 -
+        phi)] / t^2 ghat dt` (the module identity against the same reference), the
+        weights `cv = wq ghat / t^2` (0 at t = 0) and the t = 0 node's limit `edge = wq_0
+        V_i / 2` (n,), with `wq0`; and `w2 = wq ghat`, the weights of `E sigma'(z + o) -
+        sigma'(z) = (1/pi) INT Re[e^{itz}(phi - 1)] ghat dt`. `reach_var` widens the
+        window (and the grid) for a Gaussian offset of up to that variance added to the
+        law later (`twogroup.law_plus`).
 
         The residual decays like `e^{-(|z| - R)}` outside the offset's reach `R` (every
         effect's largest shift, twice for the centering, plus `kappa` sd), so `zmax = R +
@@ -1912,7 +1916,8 @@ class CharFnSpectral(CharFnOffset):
         factors."""
         n = X.shape[0]
         u = _umax(design)
-        shift, var = 0.0, float(jnp.max(jnp.asarray(offset_var) + jnp.zeros(())))
+        shift = 0.0
+        var = float(jnp.max(jnp.asarray(offset_var) + jnp.zeros(()))) + float(reach_var)
         for alpha, mu, v in effects:
             live = jnp.asarray(alpha) > 1e-10
             shift += 2.0 * float(jnp.max(jnp.where(live, u * jnp.abs(jnp.asarray(mu)), 0.0)))
@@ -1924,8 +1929,9 @@ class CharFnSpectral(CharFnOffset):
         tau, wq, psi = ref.grid(Tmax, ntau)
         phi, V = self.mixture_cf(Bernoulli(), jnp.zeros(n), X, effects, design, tau, wq,
                                  psi, offset_var=offset_var, colmean=colmean)
-        cv, w1, _ = _weights(tau, wq, psi)
-        return phi, tau, w1, zmax, cv, 0.5 * wq[0] * V
+        cv, w1, w2 = _weights(tau, wq, psi)
+        return dict(phi=phi, tau=tau, w1=w1, w2=w2, zmax=zmax, cv=cv, edge=0.5 * wq[0] * V,
+                    wq0=wq[0])
 
     def _cheb_factor_fn(self, design, base, y, tau, wq, psi):
         """The factor builder for `offset_cf` on a dense design: the smallest ladder N
