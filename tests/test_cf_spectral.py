@@ -50,7 +50,14 @@ from gibss.cf_spectral import (
     two_level_design,
 )
 from gibss.methods import fit_glm_susie
-from gibss.response import _PROBIT_MIXTURES, Bernoulli, Binomial, Smoothed
+from gibss.response import (
+    _PROBIT_MIXTURES,
+    Bernoulli,
+    Binomial,
+    Poisson,
+    Smoothed,
+    TwoGroupMarginal,
+)
 from gibss.response_ser import _gh_rule
 
 GH_NODES, GH_LOGW = _gh_rule(120)
@@ -106,7 +113,10 @@ def _problem(rng, layout, n=14, p=4, L=2):
 
 def _brute(Xt, others, eta, s, m, sd, order=None):
     """sum_i s_i E A(eta_i - mean_i + o'_i + xt_ij b) per column j, b ~ N(m_j, sd_j^2),
-    with o' the enumerated product mixture (+ N(0, OV)); eta carries the offset mean."""
+    with o' the enumerated product mixture (+ N(0, OV)); eta carries the offset mean. `s`
+    a list of `(s_r, c_r)` row components sums `s_r E A(... + c_r)` over them."""
+    if isinstance(s, list):
+        return sum(_brute(Xt, others, eta + c, sr, m, sd, order) for sr, c in s)
     n, p = Xt.shape
     mean = sum(Xt @ (a * mu) for a, mu, _ in others)
     out = np.zeros(p)
@@ -134,6 +144,16 @@ def _setup(layout, family, ref, seed=0):
         ntr = rng.integers(1, 5, size=n).astype(float)
         y = np.minimum(rng.poisson(1.0, size=n), ntr).astype(float)
         base, yleaf, s = Binomial(), (jnp.asarray(y), jnp.asarray(ntr)), ntr
+    elif family == "twogroup":
+        # llr = log f1/f0: A(eta + llr) - A(eta), with one row past the cut each way
+        # (their logistic limit, y = 1 / y = 0)
+        llr = rng.normal(0.5, 2.0, size=n)
+        llr[1], llr[2] = 45.0, -45.0
+        base, yleaf = TwoGroupMarginal(), jnp.asarray(llr)
+        y_, comps = base.softplus_terms(yleaf)
+        y = np.asarray(y_)
+        s = [(np.broadcast_to(np.asarray(sr, dtype=float), (n,)),
+              np.zeros(n) if cr is None else np.asarray(cr)) for sr, cr in comps]
     else:
         y = (rng.uniform(size=n) < 0.4).astype(float)
         base, yleaf, s = Bernoulli(), jnp.asarray(y), np.ones(n)
@@ -156,7 +176,7 @@ LAYOUTS = ["dense01", "dense_centered", "bcoo", "bcoo_centered", "dense_continuo
 
 
 @pytest.mark.parametrize("ref", REFS, ids=REF_IDS)
-@pytest.mark.parametrize("family", ["bernoulli", "binomial"])
+@pytest.mark.parametrize("family", ["bernoulli", "binomial", "twogroup"])
 @pytest.mark.parametrize("layout", LAYOUTS)
 def test_terms_match_enumerated_mixture(layout, family, ref):
     """The surrogate (relative to its own b = 0 value) and all five (m, s)-derivative
@@ -186,7 +206,7 @@ def test_terms_match_enumerated_mixture(layout, family, ref):
 
 
 @pytest.mark.parametrize("ref", REFS, ids=REF_IDS)
-@pytest.mark.parametrize("family", ["bernoulli", "binomial"])
+@pytest.mark.parametrize("family", ["bernoulli", "binomial", "twogroup"])
 @pytest.mark.parametrize("layout", LAYOUTS)
 def test_kernel_is_the_q2_cavi_optimum(layout, family, ref):
     """The solved (m, s) is stationary for the brute-force ELBO, elbo_rel equals it, and
@@ -275,6 +295,24 @@ def test_gaussian_offset_law_matches_moment_matched_gaussian(layout):
     np.testing.assert_allclose((elbo(m + h, sd) - elbo(m - h, sd)) / (2 * h), 0.0, atol=1e-6)
     null = float(spectral_null_loglik(aux, jnp.asarray(eta)))
     assert abs(null - (y @ eta - base0[0])) < 1e-9
+
+
+def test_twogroup_softplus_terms():
+    """The two-group row as softplus components: y eta - sum_r s_r A(eta + c_r) is the
+    marginal A(eta + llr) - A(eta) exactly within the cut, and its logistic limit past it
+    (the eta-free constant llr dropped)."""
+    eta = np.linspace(-6, 6, 25)[:, None]
+    base = TwoGroupMarginal()
+    llr = np.array([-39.0, -3.0, 0.0, 0.7, 12.0, 39.0, 41.0, -41.0, 300.0])
+    y, comps = base.softplus_terms(jnp.asarray(llr))
+    rep_ = np.asarray(y) * eta - sum(
+        np.asarray(sr) * np.logaddexp(0.0, eta + (0.0 if cr is None else np.asarray(cr)))
+        for sr, cr in comps)
+    exact = np.asarray(base.terms(jnp.asarray(eta), jnp.asarray(llr))[0])
+    const = np.where(llr > base.llr_cut, llr, 0.0)
+    np.testing.assert_allclose(rep_ + const, exact, atol=1e-12)
+    with pytest.raises(TypeError, match="TwoGroupMarginal"):
+        Smoothed(Poisson(), CharFnSpectral())
 
 
 def test_two_level_design_detection():

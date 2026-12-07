@@ -66,7 +66,6 @@ from .grouped_ph import (
     solve_baseline,
 )
 from .linear import LinearData, _empty_effect, update_prior_variance_index_step
-from .response import Smoothed, TwoGroupMarginal
 
 __all__ = [
     "LehmannData",
@@ -170,15 +169,7 @@ def _profile_baseline(data, state):
     fs = state.family_state
     eta = fs.intercept_value + fs.glm_offset + jnp.asarray(state.total_message.mean)
     eta = jnp.broadcast_to(jnp.asarray(eta, dtype=float), (data.grouped.bin_of.shape[0],))
-    if isinstance(fs.response, Smoothed):
-        ov = glm._offset_var(state, True)
-        order = getattr(fs.response.smoother, "order", fs.quadrature_order)
-        nodes_np, wts_np = np.polynomial.hermite.hermgauss(order)
-        nodes = jnp.asarray(nodes_np)[:, None]
-        wts = jnp.asarray(wts_np / np.sqrt(np.pi))[:, None]
-        sd = jnp.sqrt(2.0 * jnp.maximum(jnp.asarray(ov), 0.0))
-    else:
-        nodes, wts, sd = jnp.zeros((1, 1)), jnp.ones((1, 1)), jnp.zeros(())
+    sd, nodes, wts = twogroup.offset_rule(state)
     llr, base, _, _ = _inner_em(data.grouped, fs.theta, eta, sd, nodes, wts,
                                 jnp.asarray(fs.llr), fs.inner_max_iter, fs.inner_tol)
     return replace(state, family_state=replace(fs, llr=llr, baseline=base))
@@ -196,7 +187,8 @@ def initialize_state(data, L=1, theta=1.0, pi=0.1, response=None,
     the inner EM at eta = logit(pi) for every gene (no effects yet)."""
     if not 0.0 < pi < 1.0:
         raise ValueError(f"pi (the fraction of non-null genes) must be in (0, 1); got {pi}")
-    response = TwoGroupMarginal() if response is None else response
+    response = twogroup.default_response() if response is None else response
+    twogroup.check_design(data, response)
     n = data.grouped.bin_of.shape[0]
     p = data.X.shape[1]
     b0 = float(np.log(pi) - np.log1p(-pi))

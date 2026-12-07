@@ -113,6 +113,15 @@ class ResponseModel:
         evaluation."""
         return aux, 1.0
 
+    def softplus_terms(self, aux):
+        """`(y, ((s_1, c_1), ...))` with `terms(eta, aux)[0] = y*eta - sum_r s_r A(eta + c_r)`,
+        `A = softplus`: the row as weighted, shifted logistic cumulants, the form the
+        spectral CF kernel integrates (`cf_spectral`). A shift `c_r = None` is zero.
+        Default: one unshifted component of weight `unpack`'s scale (Bernoulli, Binomial).
+        Meaningful only for responses whose log-likelihood has this form."""
+        y, s = self.unpack(aux)
+        return y, ((s, None),)
+
     def cumulant_terms(self, eta):
         """The y-free UNIT cumulant in `terms` sign convention, `(-A, -A', A'')` at scale 1:
         what `terms(eta, 0)` is for a plain-observation family. The Compress / CF offset
@@ -2348,11 +2357,30 @@ class TwoGroupMarginal(ResponseModel):
         weight = w(eta) = mu(1-mu)  -- the EM/MM majorizer (>=  -loglik'', monotone).
     """
 
+    # Rows with |llr| above this go to their logistic limit in `softplus_terms` (see there).
+    llr_cut: float = 40.0
+
     def terms(self, eta, aux):
         s = jax.nn.sigmoid(eta)
         ez = jax.nn.sigmoid(eta + aux)
         loglik = jax.nn.softplus(eta + aux) - jax.nn.softplus(eta)
         return loglik, ez - s, s * (1.0 - s)
+
+    def softplus_terms(self, aux):
+        """loglik = A(eta + llr) - A(eta): components `(+1, 0)` and `(-1, llr)` with `y = 0`
+        (the spectral kernel's convention is `y eta - sum_r s_r A(eta + c_r)`).
+
+        A row with `|llr| > llr_cut` takes its logistic limit instead, which keeps the
+        kernel's frequency grid from having to reach out to `eta + llr`: for `llr > cut`,
+        `A(eta + llr) = eta + llr + A(-(eta + llr))`, so the row is `y = 1` with the
+        shifted component dropped (and the eta-free `llr` constant, which cancels in every
+        Bayes factor); for `llr < -cut`, `A(eta + llr) ~ 0` and the row is `y = 0`. Either
+        way the dropped term is `A(-|eta + llr| ...)`, of size `e^{-(cut - |eta|)}`."""
+        llr = jnp.asarray(aux)
+        keep = jnp.abs(llr) <= self.llr_cut
+        one = jnp.ones_like(llr)
+        y = (llr > self.llr_cut).astype(llr.dtype)
+        return y, ((one, None), (jnp.where(keep, -one, 0.0), jnp.where(keep, llr, 0.0)))
 
 
 @dataclass(frozen=True)

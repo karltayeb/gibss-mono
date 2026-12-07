@@ -49,9 +49,8 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 
-from . import glm, twogroup
+from . import twogroup
 from .engine import Schedule, fit_ibss, fit_ibss_greedy
-from .response import Smoothed
 
 __all__ = [
     "BetaMixture",
@@ -213,13 +212,7 @@ def _offset_rule(state, b0_free):
     variance excluded when b0 is free), one node at sd = 0 (the plug-in) otherwise."""
     fs = state.family_state
     rest = jnp.asarray(fs.glm_offset + jnp.asarray(state.total_message.mean), dtype=float)
-    if not isinstance(fs.response, Smoothed):
-        return rest, jnp.zeros(()), jnp.zeros((1, 1)), jnp.ones((1, 1))
-    ov = glm._offset_var(state, include_intercept_var=not b0_free)
-    order = getattr(fs.response.smoother, "order", fs.quadrature_order)
-    x, w = np.polynomial.hermite.hermgauss(order)
-    sd = jnp.sqrt(2.0 * jnp.maximum(jnp.asarray(ov), 0.0))
-    return rest, sd, jnp.asarray(x)[:, None], jnp.asarray(w / np.sqrt(np.pi))[:, None]
+    return (rest,) + twogroup.offset_rule(state, include_intercept_var=not b0_free)
 
 
 def _prior(b0, rest, sd, nodes, wts):

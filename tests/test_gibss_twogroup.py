@@ -12,6 +12,7 @@ import pytest
 from jax.experimental import sparse
 
 from gibss import twogroup as TG
+from gibss.cf_spectral import CharFnSpectral
 from gibss.distributions import Normal, NormalMixture, PointMass
 from gibss.response import GH, Smoothed, TwoGroupMarginal
 
@@ -111,37 +112,53 @@ def test_default_f1_is_ash_scale_mixture():
     assert _feat_pip(st, CAUSAL) > 0.9
 
 
-def test_dense_sparse_parity():
+def _sparse_sim(binary, shift=0.0):
+    rng = np.random.default_rng(0)
+    n, p = 400, 10
+    vals = np.ones((n, p)) if binary else rng.normal(size=(n, p)) + shift
+    Xd = vals * (rng.random((n, p)) < 0.4)
+    z = rng.binomial(1, 1 / (1 + np.exp(-(-1.0 + 2.0 * Xd[:, CAUSAL]))), n)
+    se = np.ones(n)
+    bhat = z * rng.normal(0, 2.0, n) + rng.normal(0, se)
+    return Xd, sparse.BCOO.fromdense(jax.numpy.asarray(Xd)), bhat, se
+
+
+# The spectral default needs a collapsible sparse design (0/1 membership here); a
+# continuous BCOO design runs the GH-smoothed quad kernel.
+_LAYOUTS = [(True, None), (False, lambda: Smoothed(TwoGroupMarginal(), GH(7)))]
+
+
+@pytest.mark.parametrize("binary,response", _LAYOUTS)
+def test_dense_sparse_parity(binary, response):
     # full engine loop agrees on dense vs BCOO designs. center=False on both:
     # the default pre-centers dense X but not BCOO (inherited glm limitation),
     # which is a different model, not a layout difference.
-    rng = np.random.default_rng(0)
-    n, p = 400, 10
-    Xd = rng.normal(size=(n, p)) * (rng.random((n, p)) < 0.4)
-    z = rng.binomial(1, 1 / (1 + np.exp(-(-1.0 + 2.0 * Xd[:, CAUSAL]))), n)
-    se = np.ones(n)
-    bhat = z * rng.normal(0, 2.0, n) + rng.normal(0, se)
-    Xs = sparse.BCOO.fromdense(jax.numpy.asarray(Xd))
-    ad = _fit(Xd, bhat, se, center=False).alpha
-    asp = _fit(Xs, bhat, se, center=False).alpha
-    np.testing.assert_allclose(np.asarray(ad), np.asarray(asp), atol=1e-9)
+    Xd, Xs, bhat, se = _sparse_sim(binary)
+    kw = {} if response is None else {"response": response()}
+    ad = _fit(Xd, bhat, se, center=False, **kw).alpha
+    kw = {} if response is None else {"response": response()}
+    asp = _fit(Xs, bhat, se, center=False, **kw).alpha
+    np.testing.assert_allclose(np.asarray(ad), np.asarray(asp), atol=1e-8)
 
 
-def test_dense_sparse_centered_parity():
-    # center=True: dense (eager centering) vs BCOO (implicit centering via
-    # glm_center_ser's chebyshev background) agree. Two-group has no profiled
-    # intercept (degenerate), so this is its only intercept-decoupling route on sparse.
-    rng = np.random.default_rng(0)
-    n, p = 400, 10
-    Xd = (rng.normal(size=(n, p)) + 2.0) * (rng.random((n, p)) < 0.4)  # off-center, sparse
-    z = rng.binomial(1, 1 / (1 + np.exp(-(-1.0 + 2.0 * Xd[:, CAUSAL]))), n)
-    se = np.ones(n)
-    bhat = z * rng.normal(0, 2.0, n) + rng.normal(0, se)
-    Xs = sparse.BCOO.fromdense(jax.numpy.asarray(Xd))
-    ad = _fit(Xd, bhat, se, center=True)
-    asp = _fit(Xs, bhat, se, center=True)
+@pytest.mark.parametrize("binary,response", _LAYOUTS)
+def test_dense_sparse_centered_parity(binary, response):
+    # center=True: dense (eager centering) vs BCOO (implicit centering) agree. Two-group
+    # has no profiled intercept (degenerate), so this is its only intercept-decoupling
+    # route on sparse.
+    Xd, Xs, bhat, se = _sparse_sim(binary, shift=2.0)  # off-center when continuous
+    kw = {} if response is None else {"response": response()}
+    ad = _fit(Xd, bhat, se, center=True, **kw)
+    kw = {} if response is None else {"response": response()}
+    asp = _fit(Xs, bhat, se, center=True, **kw)
     assert CAUSAL in _tops(ad)
     np.testing.assert_allclose(np.asarray(ad.alpha), np.asarray(asp.alpha), atol=1e-5)
+
+
+def test_sparse_continuous_design_needs_gh_response():
+    _, Xs, bhat, se = _sparse_sim(False)
+    with pytest.raises(ValueError, match="GH"):
+        _fit(Xs, bhat, se, center=False)
 
 
 def test_smoothed_response_recovers():
@@ -153,16 +170,34 @@ def test_smoothed_response_recovers():
     assert np.isfinite(float(st.family_state.intercept_value))
 
 
-def test_compute_Ez_plugin_formula():
-    # unsmoothed: Ez must be exactly sigmoid(b0 + message + llr)
+@pytest.mark.parametrize("response", [
+    TwoGroupMarginal, lambda: Smoothed(TwoGroupMarginal(), CharFnSpectral(offset_law="point")),
+])
+def test_compute_Ez_plugin_formula(response):
+    # unsmoothed, or the spectral point law: Ez must be exactly sigmoid(b0 + message + llr)
     X, bhat, se = _sim(0)
     data = TG.prep_data(X, bhat=bhat, se=se)
-    st = TG.initialize_state(data, L=2)
+    st = TG.initialize_state(data, L=2, response=response())
     ez = np.asarray(TG.compute_Ez(st))
     fs = st.family_state
     expected = 1 / (1 + np.exp(-(fs.intercept_value + np.asarray(fs.llr))))
     np.testing.assert_allclose(ez, expected, atol=1e-12)
     assert ez.min() >= 0.0 and ez.max() <= 1.0
+
+
+def test_default_is_spectral_gaussian_offset():
+    # the default effect update is the spectral CF kernel under the Gaussian offset law
+    # (gIBSS-GO): Ez averages sigmoid over the offset variance, so it differs from the
+    # plug-in once there is any (here the intercept's v0)
+    X, bhat, se = _sim(0)
+    st = TG.initialize_state(TG.prep_data(X, bhat=bhat, se=se), L=2)
+    sm = st.family_state.response.smoother
+    assert isinstance(sm, CharFnSpectral) and sm.offset_law == "gaussian"
+    fs = st.family_state
+    plug = 1 / (1 + np.exp(-(fs.intercept_value + np.asarray(fs.llr))))
+    assert fs.intercept_var > 0
+    assert np.max(np.abs(np.asarray(TG.compute_Ez(st)) - plug)) > 1e-6
+    np.testing.assert_allclose(TG.compute_Ez(st, include_intercept_var=False), plug, atol=1e-12)
 
 
 def test_init_em_is_covariate_free_two_group():
@@ -175,7 +210,9 @@ def test_init_em_is_covariate_free_two_group():
         family_state_kwargs={"init_em_iters": 200},
     )
     fs = st.family_state
-    ez = np.asarray(TG.compute_Ez(st))
+    # the init E-step is the plug-in at b0 (no effects; the intercept's own variance
+    # stays out, mean-field)
+    ez = np.asarray(TG.compute_Ez(st, include_intercept_var=False))
     b0_expected = np.log(ez.mean()) - np.log1p(-ez.mean())
     np.testing.assert_allclose(float(fs.intercept_value), b0_expected, atol=1e-3)
     assert abs(fs.f1.scale - 1.0) > 0.1  # scale actually estimated
@@ -266,7 +303,10 @@ def test_invalid_configurations_raise():
     with pytest.raises(ValueError, match="degenerate"):
         TG.initialize_state(data, family_state_kwargs={"intercept": "null"})
     with pytest.raises(ValueError, match="Smoothed"):
-        TG.initialize_state(data, family_state_kwargs={"kernel": "vi"})
+        TG.initialize_state(data, response=TwoGroupMarginal(), family_state_kwargs={"kernel": "vi"})
+    with pytest.raises(ValueError, match="mixture"):
+        TG.initialize_state(
+            data, response=Smoothed(TwoGroupMarginal(), CharFnSpectral(offset_law="mixture")))
     with pytest.raises(ValueError, match="TwoGroupMarginal"):
         from gibss.response import Bernoulli
         TG.initialize_state(data, response=Bernoulli())

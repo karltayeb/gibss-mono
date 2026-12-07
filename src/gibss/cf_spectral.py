@@ -116,7 +116,7 @@ from .cf_offset import (
     offset_cf_sparse,
 )
 from .operators import BCOOOperator
-from .response import _PROBIT_MIXTURES, Bernoulli
+from .response import _PROBIT_MIXTURES, Bernoulli, TwoGroupMarginal
 
 __all__ = [
     "CharFnSpectral",
@@ -486,14 +486,14 @@ def _dense_of(design):
 # ----------------------------------------------------------------------------------------
 
 
-def _reach(offset, design, m, v, V, kappa):
+def _reach(extent, design, m, v, V, kappa):
     """Half-width of the z-range the Fourier sum must represent without aliasing: the
-    farthest row `|eta|`, plus the largest effect shift `|xt m|`, plus `kappa` sd of the
-    combined offset + effect spread."""
+    farthest row `extent = max |eta + c|` (`_offset_extent`), plus the largest effect
+    shift `|xt m|`, plus `kappa` sd of the combined offset + effect spread."""
     u = _umax(design)
     shift = float(jnp.max(u * jnp.abs(m)))
     spread = float(jnp.max(V)) + float(jnp.max(u**2 * v))
-    return float(jnp.max(jnp.abs(offset))) + shift + kappa * math.sqrt(max(spread, 0.0))
+    return float(extent) + shift + kappa * math.sqrt(max(spread, 0.0))
 
 
 def spectral_ntau(reach, Tmax, pad, safety=1.3, max_ntau=1 << 14):
@@ -525,10 +525,40 @@ def _period(tau):
 # ----------------------------------------------------------------------------------------
 
 
-def _unpack(base, y, n):
-    yy, s = base.unpack(y)
-    yy = jnp.asarray(yy)
-    return yy, jnp.broadcast_to(jnp.asarray(s, dtype=yy.dtype), (n,))
+def _components(base, y, n):
+    """`(y, comps)`: the row as `y eta - sum_r s_r A(eta + c_r)` (`ResponseModel.
+    softplus_terms`), each `s_r, c_r` broadcast to (n,), `c_r` None for no shift. A
+    Bernoulli / Binomial row is one unshifted component of weight 1 / n_trials; the
+    two-group marginal is `(+1, 0)` and `(-1, llr)`. Everything the kernel builds from the
+    rows is linear in the components, so a row's weights fold into one complex multiplier
+    `sum_r s_r e^{i t c_r}` and its moments into `sum_r s_r (eta + c_r)` etc."""
+    yy, comps = base.softplus_terms(y)
+    yy = jnp.broadcast_to(jnp.asarray(yy, dtype=jnp.float64), (n,))
+    out = tuple(
+        (jnp.broadcast_to(jnp.asarray(sr, dtype=yy.dtype), (n,)),
+         None if cr is None else jnp.broadcast_to(jnp.asarray(cr, dtype=yy.dtype), (n,)))
+        for sr, cr in comps
+    )
+    return yy, out
+
+
+def _scale_abs(base, y, n):
+    """`sum_r |s_r|` per row (n,): the row's total cumulant weight, for roundoff floors and
+    error weights (the signed total cancels for the two-group marginal)."""
+    _, comps = _components(base, y, n)
+    return sum(jnp.abs(sr) for sr, _ in comps)
+
+
+def _offset_extent(base, y, offset):
+    """`max_{i, r} |eta_i + c_ir|` over the components with nonzero weight: the farthest
+    point the Fourier sum must represent at rest."""
+    offset = jnp.asarray(offset)
+    _, comps = _components(base, y, offset.shape[0])
+    ext = 0.0
+    for sr, cr in comps:
+        z = offset if cr is None else offset + cr
+        ext = max(ext, float(jnp.max(jnp.where(sr != 0.0, jnp.abs(z), 0.0))))
+    return ext
 
 
 def _weights(tau, wq, psi):
@@ -615,19 +645,40 @@ def _finish(trap, lim, aff, wq0):
     return -(trap + wq0 * lim) / jnp.pi + aff
 
 
+class RowMoments(NamedTuple):
+    """The rows' component-summed weights: `s = sum_r s_r`, `se = sum_r s_r (eta + c_r)`
+    (each (n,)), and the components themselves for the closed-form reference sums."""
+
+    s: Any
+    se: Any
+    comps: Any
+
+
 def _row_weights(aux, offset, base):
-    """`W_ik = s_i phi_i(t_k) e^{i t_k eta_i}` (n, ntau), with `y` and `s`."""
+    """`W_ik = c_i(t_k) phi_i(t_k) e^{i t_k eta_i}` (n, ntau), `c_i(t) = sum_r s_r e^{i t
+    c_r}` the row's component multiplier (just `s_i` for an unshifted row), with `y`, the
+    `RowMoments` and `c` itself (for the reference weights)."""
     n = aux.phi.shape[0]
-    y, s = _unpack(base, aux.y, n)
-    return s[:, None] * aux.phi * jnp.exp(1j * aux.tau[None, :] * offset[:, None]), y, s
+    y, comps = _components(base, aux.y, n)
+    t = aux.tau[None, :]
+    mult = 0.0
+    s_tot = jnp.zeros(n)
+    se = jnp.zeros(n)
+    for sr, cr in comps:
+        mult = mult + (sr[:, None] if cr is None else sr[:, None] * jnp.exp(1j * t * cr[:, None]))
+        s_tot = s_tot + sr
+        se = se + sr * (offset if cr is None else offset + cr)
+    phase = jnp.exp(1j * t * offset[:, None])
+    return mult * aux.phi * phase, y, RowMoments(s_tot, se, comps), mult
 
 
-def _ref_weights(ref, aux, offset, s):
-    """`Z_ik = s_i zeta_i(t_k) e^{i t_k eta_i}` (n, ntau), or None for the null reference."""
+def _ref_weights(ref, aux, offset, mult):
+    """`Z_ik = c_i(t_k) zeta_i(t_k) e^{i t_k eta_i}` (n, ntau), or None for the null
+    reference."""
     zeta = _zeta(ref, aux)
     if zeta is None:
         return None
-    return s[:, None] * zeta * jnp.exp(1j * aux.tau[None, :] * offset[:, None])
+    return mult * zeta * jnp.exp(1j * aux.tau[None, :] * offset[:, None])
 
 
 # --- closed-form reference sums --------------------------------------------------------
@@ -649,7 +700,7 @@ class SupportClosed(NamedTuple):
 
 class EntryClosed(NamedTuple):
     """The reference's closed-form sum over every entry of a dense design (`a = x`, `b =
-    x^2`; anchored at 0)."""
+    x^2`; anchored at 0). `sw`, `eta` are tuples over the row components."""
 
     Xb: Any
     sw: Any
@@ -657,19 +708,31 @@ class EntryClosed(NamedTuple):
     V: Any
 
 
-def _closed_prepare(ref, design, aux, offset, s):
+def _closed_prepare(ref, design, aux, offset, rows):
+    """The reference's closed-form data. Each row component `(s_r, c_r)` is its own
+    entry set at offset `eta + c_r` (one copy per component, concatenated)."""
     if ref.kind == "null":
         return None
-    if isinstance(design, TwoLevelDesign):
+    shifted = [
+        (sr, offset if cr is None else offset + cr) for sr, cr in rows.comps
+    ]
+    if isinstance(design, (TwoLevelDesign, LevelDesign)):
         r, c = design.rows, design.cols
-        a, b = _factor_ab(ref, design.hi, design.lo)
-        return SupportClosed(c, s[r], offset[r], aux.V[r], a[c], b[c])
-    if isinstance(design, LevelDesign):
-        r, c = design.rows, design.cols
-        a, b = _factor_ab(ref, design.levels[design.lvl, c], design.levels[0][c])
-        return SupportClosed(c, s[r], offset[r], aux.V[r], a, b)
+        if isinstance(design, TwoLevelDesign):
+            a, b = _factor_ab(ref, design.hi, design.lo)
+            a, b = a[c], b[c]
+        else:
+            a, b = _factor_ab(ref, design.levels[design.lvl, c], design.levels[0][c])
+        k = len(shifted)
+        return SupportClosed(
+            jnp.tile(c, k), jnp.concatenate([sr[r] for sr, _ in shifted]),
+            jnp.concatenate([z[r] for _, z in shifted]), jnp.tile(aux.V[r], k),
+            jnp.tile(a, k), jnp.tile(b, k),
+        )
     d = _dense_of(design)
-    return EntryClosed(d.Xb, s, offset, aux.V)
+    return EntryClosed(
+        d.Xb, tuple(sr for sr, _ in shifted), tuple(z for _, z in shifted), aux.V
+    )
 
 
 def _plugin_channels(z, a, sw):
@@ -732,14 +795,17 @@ def _closed_terms(ref, closed, m, s):
 
     def block(args):
         x, mj, sj = args
-        z = closed.eta[:, None] + x * mj[None, :]
-        sw = closed.sw[:, None]
-        if ref.kind == "plugin":
-            ch = _plugin_channels(z, x, sw)
-        else:
-            w = closed.V[:, None] + x * x * sj[None, :] ** 2
-            ch = _gauss_channels(ref.order, z, w, x, x * x, sj[None, :], sw)
-        return jnp.sum(ch, axis=1)  # (6, pb)
+        acc = 0.0
+        for sw, eta in zip(closed.sw, closed.eta):
+            z = eta[:, None] + x * mj[None, :]
+            sw = sw[:, None]
+            if ref.kind == "plugin":
+                ch = _plugin_channels(z, x, sw)
+            else:
+                w = closed.V[:, None] + x * x * sj[None, :] ** 2
+                ch = _gauss_channels(ref.order, z, w, x, x * x, sj[None, :], sw)
+            acc = acc + jnp.sum(ch, axis=1)
+        return acc  # (6, pb)
 
     out = jax.lax.map(block, (closed.Xb, mb, sb))  # (nb, 6, pb)
     return out.transpose(1, 0, 2).reshape(6, nb * pb)[:, :p]
@@ -780,12 +846,12 @@ def _collapse(ref, design, aux, offset, base):
     """Two-level collapse: the group sums over the support set and its complement from ONE
     `M^T B` product, `M = [Re W, Im W, (Re Z, Im Z), s, s eta, s V, y]`."""
     ntau = aux.phi.shape[1]
-    W, y, s = _row_weights(aux, offset, base)
-    Z = _ref_weights(ref, aux, offset, s)
+    W, y, rows, mult = _row_weights(aux, offset, base)
+    Z = _ref_weights(ref, aux, offset, mult)
     cols = [jnp.real(W), jnp.imag(W)]
     if Z is not None:
         cols += [jnp.real(Z), jnp.imag(Z)]
-    cols.append(jnp.stack([s, s * offset, s * aux.V, y], axis=1))
+    cols.append(jnp.stack([rows.s, rows.se, rows.s * aux.V, y], axis=1))
     M = jnp.concatenate(cols, axis=1)
     R = M.T @ design.B  # (c, p); dense @ BCOO keeps the u @ X form
     tot = jnp.sum(M, axis=0)
@@ -806,7 +872,7 @@ def _collapse(ref, design, aux, offset, base):
     ytil = hi * y1 + lo * y0  # sum_i y_i xt_ij
     pre = LevelPre(
         jnp.stack([hi, lo]), S, Zs, jnp.stack([n1, n0]), jnp.stack([e1, e0]),
-        jnp.stack([v1, v0]), lo, _closed_prepare(ref, design, aux, offset, s),
+        jnp.stack([v1, v0]), lo, _closed_prepare(ref, design, aux, offset, rows),
     )
     return pre, ytil
 
@@ -816,12 +882,12 @@ def _collapse_levels(ref, design, aux, offset, base):
     `M^T B_k` product each (`M` as in `_collapse`), the baseline's as the remainder of
     the row totals. Exact: the levels ARE the column values."""
     ntau = aux.phi.shape[1]
-    W, y, s = _row_weights(aux, offset, base)
-    Z = _ref_weights(ref, aux, offset, s)
+    W, y, rows, mult = _row_weights(aux, offset, base)
+    Z = _ref_weights(ref, aux, offset, mult)
     cols = [jnp.real(W), jnp.imag(W)]
     if Z is not None:
         cols += [jnp.real(Z), jnp.imag(Z)]
-    cols.append(jnp.stack([s, s * offset, s * aux.V, y], axis=1))
+    cols.append(jnp.stack([rows.s, rows.se, rows.s * aux.V, y], axis=1))
     M = jnp.concatenate(cols, axis=1)
     tot = jnp.sum(M, axis=0)
     K = design.K
@@ -838,7 +904,7 @@ def _collapse_levels(ref, design, aux, offset, base):
     ng, eg, vg, yg = R[:, off], R[:, off + 1], R[:, off + 2], R[:, off + 3]
     u = design.levels
     ytil = jnp.sum(u * yg, axis=0)  # sum_i y_i xt_ij
-    pre = LevelPre(u, S, Zs, ng, eg, vg, u[0], _closed_prepare(ref, design, aux, offset, s))
+    pre = LevelPre(u, S, Zs, ng, eg, vg, u[0], _closed_prepare(ref, design, aux, offset, rows))
     return pre, ytil
 
 
@@ -848,9 +914,9 @@ def _blocked(design, a, fill):
     return jnp.pad(a, (0, nb * pb - p), constant_values=fill).reshape(nb, pb)
 
 
-def _dense_moments(design, y, s, offset):
-    """`(ytil, M1, M2, E1)` = `sum_i y x`, `sum_i s x`, `sum_i s x^2`, `sum_i s x eta`
-    (p,) over the column blocks."""
+def _dense_moments(design, y, s, se):
+    """`(ytil, M1, M2, E1)` = `sum_i y x`, `sum_i s x`, `sum_i s x^2`, `sum_i se x`
+    (p,) over the column blocks (`se = sum_r s_r (eta + c_r)`, `RowMoments`)."""
     p = design.lo.shape[0]
     nb, _, pb = design.Xb.shape
 
@@ -859,17 +925,17 @@ def _dense_moments(design, y, s, offset):
         return out.reshape(nb * pb)[:p]
 
     X2 = design.Xb * design.Xb
-    return colsum(y, design.Xb), colsum(s, design.Xb), colsum(s, X2), colsum(s * offset, design.Xb)
+    return colsum(y, design.Xb), colsum(s, design.Xb), colsum(s, X2), colsum(se, design.Xb)
 
 
 def _dense_prepare(ref, design, aux, offset, base):
-    W, y, s = _row_weights(aux, offset, base)
-    Z = _ref_weights(ref, aux, offset, s)
-    ytil, M1, M2, E1 = _dense_moments(design, y, s, offset)
-    mom = (jnp.sum(s), jnp.sum(s * offset), jnp.sum(s * aux.V), M1, M2, E1)
+    W, y, rows, mult = _row_weights(aux, offset, base)
+    Z = _ref_weights(ref, aux, offset, mult)
+    ytil, M1, M2, E1 = _dense_moments(design, y, rows.s, rows.se)
+    mom = (jnp.sum(rows.s), jnp.sum(rows.se), jnp.sum(rows.s * aux.V), M1, M2, E1)
     pre = EntryPre(
         W.T, None if Z is None else Z.T, jnp.sum(jnp.real(W), axis=0), mom,
-        _closed_prepare(ref, design, aux, offset, s),
+        _closed_prepare(ref, design, aux, offset, rows),
     )
     return pre, ytil
 
@@ -889,12 +955,12 @@ def _cheb_prepare(ref, design, aux, offset, base):
     ntau = aux.phi.shape[1]
     N = design.theta.shape[0]
     p = d.lo.shape[0]
-    W, y, s = _row_weights(aux, offset, base)
-    Z = _ref_weights(ref, aux, offset, s)
+    W, y, rows, mult = _row_weights(aux, offset, base)
+    Z = _ref_weights(ref, aux, offset, mult)
     cols = [jnp.real(W), jnp.imag(W)]
     if Z is not None:
         cols += [jnp.real(Z), jnp.imag(Z)]
-    cols.append(jnp.stack([s, s * offset, s * aux.V], axis=1))
+    cols.append(jnp.stack([rows.s, rows.se, rows.s * aux.V], axis=1))
     Wri = jnp.concatenate(cols, axis=1)  # (n, c)
     C = _cheb_matrix(design.theta)
     mid, half = _mid_half(d)
@@ -925,8 +991,8 @@ def _cheb_prepare(ref, design, aux, offset, base):
         Zs = S
     ng, eg, vg = Nq[..., off], Nq[..., off + 1], Nq[..., off + 2]
     u = mid[None, :] + half[None, :] * jnp.cos(design.theta)[:, None]  # (N, p)
-    ytil = _dense_moments(d, y, s, offset)[0]
-    pre = LevelPre(u, S, Zs, ng, eg, vg, jnp.zeros(p), _closed_prepare(ref, design, aux, offset, s))
+    ytil = _dense_moments(d, y, rows.s, rows.se)[0]
+    pre = LevelPre(u, S, Zs, ng, eg, vg, jnp.zeros(p), _closed_prepare(ref, design, aux, offset, rows))
     return pre, ytil
 
 
@@ -1146,7 +1212,7 @@ def glm_spectral_ser(design, aux, offset, prior_variance, base=Bernoulli(), ref=
     # the optimum a Newton step gains less than that; the line search must not read noise
     # as a decrease (each rejected trial is a full evaluation, a pass over X when dense).
     # The 2-cycle it guards against loses O(1) nats per step, far above this floor.
-    noise = 1e-12 * (1.0 + jnp.sum(_unpack(base, aux.y, aux.phi.shape[0])[1]))
+    noise = 1e-12 * (1.0 + jnp.sum(_scale_abs(base, aux.y, aux.phi.shape[0])))
 
     def terms(m, s):
         return _spectral_terms(ref, design, aux, pre, m, s)
@@ -1379,22 +1445,26 @@ def spectral_null_loglik(aux, offset, base=Bernoulli(), ref=Reference()):
     (gaussian reference; the residual is O(t^3) at 0)."""
     offset = jnp.asarray(offset)
     n = aux.phi.shape[0]
-    y, s = _unpack(base, aux.y, n)
+    y, comps = _components(base, aux.y, n)
     cv, _, _ = _weights(aux.tau, aux.wq, aux.psi)
-    phase = jnp.exp(1j * aux.tau[None, :] * offset[:, None])
-    if ref.logistic:
-        resid = jnp.real((aux.phi - 1.0) * phase)
-        corr = (resid @ cv + aux.wq[0] * (-0.5 * aux.V)) / jnp.pi  # A - E A
-        ref_val = jax.nn.softplus(offset)
-    else:
-        gamma = jnp.exp(-0.5 * aux.V[:, None] * aux.tau[None, :] ** 2)
-        resid = jnp.real((aux.phi - gamma) * phase)
-        corr = (resid @ cv) / jnp.pi
-        ref_val = _gauss_channels(
-            ref.order, offset, aux.V, jnp.zeros_like(offset), jnp.zeros_like(offset),
-            jnp.zeros_like(offset), jnp.ones_like(offset),
-        )[0]
-    return jnp.sum(y * offset - s * (ref_val - corr))
+    total = jnp.sum(y * offset)
+    for s, c in comps:
+        z = offset if c is None else offset + c
+        phase = jnp.exp(1j * aux.tau[None, :] * z[:, None])
+        if ref.logistic:
+            resid = jnp.real((aux.phi - 1.0) * phase)
+            corr = (resid @ cv + aux.wq[0] * (-0.5 * aux.V)) / jnp.pi  # A - E A
+            ref_val = jax.nn.softplus(z)
+        else:
+            gamma = jnp.exp(-0.5 * aux.V[:, None] * aux.tau[None, :] ** 2)
+            resid = jnp.real((aux.phi - gamma) * phase)
+            corr = (resid @ cv) / jnp.pi
+            ref_val = _gauss_channels(
+                ref.order, z, aux.V, jnp.zeros_like(z), jnp.zeros_like(z),
+                jnp.zeros_like(z), jnp.ones_like(z),
+            )[0]
+        total = total - jnp.sum(s * (ref_val - corr))
+    return total
 
 
 # ----------------------------------------------------------------------------------------
@@ -1475,6 +1545,15 @@ class CharFnSpectral(CharFnOffset):
             )
         Reference(self.reference, self.mixture_order)  # validates
 
+    def validate(self, base):
+        # the kernel integrates any row of the form y eta - sum_r s_r A(eta + c_r)
+        # (`ResponseModel.softplus_terms`): the logistic base and the two-group marginal
+        if not isinstance(base, (Bernoulli, TwoGroupMarginal)):
+            raise TypeError(
+                "CharFnSpectral supports the logistic (Bernoulli / Binomial) base and the "
+                f"two-group marginal (TwoGroupMarginal); got {type(base).__name__}."
+            )
+
     @property
     def ref(self) -> Reference:
         return Reference(self.reference, self.mixture_order)
@@ -1529,8 +1608,8 @@ class CharFnSpectral(CharFnOffset):
             V0 = V0 + (mom() if memo is None else memo.moments(slot, refs, mom))[1]
         if ntau is None:
             m, v = law
-            reach = max(_reach(offset, design, m, v, V0, self.kappa),
-                        float(jnp.max(jnp.abs(offset))) + self._mark.value)
+            ext = _offset_extent(base, y, offset)
+            reach = max(_reach(ext, design, m, v, V0, self.kappa), ext + self._mark.value)
             ntau = spectral_ntau(reach, Tmax, ref.pad(self.tol), self.safety)
         ntau = self._ratchet.apply(ladder_ntau(ntau), 1 << 14)
         tau, wq, psi = ref.grid(Tmax, ntau)
@@ -1565,7 +1644,7 @@ class CharFnSpectral(CharFnOffset):
         within `cheb_tol`; the exact feature scan past the ladder."""
         cv, c1, c2 = _weights(tau, wq, psi)
         n = design.Xb.shape[1]
-        ns = float(jnp.sum(_unpack(base, y, n)[1]))
+        ns = float(jnp.sum(_scale_abs(base, y, n)))
         U = float(jnp.max(_umax(design)))
         w = ns * (cv + c1 * U + c2 * U**2) / jnp.pi
 
@@ -1592,7 +1671,7 @@ class CharFnSpectral(CharFnOffset):
         m, v = (jnp.asarray(a, dtype=jnp.float64) for a in law)
         s = jnp.sqrt(v)
         n = aux.phi.shape[0]
-        sw = _unpack(base, aux.y, n)[1]
+        sw = _scale_abs(base, aux.y, n)
         zeta = _zeta(self.ref, aux)
         amp = jnp.abs(aux.phi) + (0.0 if zeta is None else jnp.abs(zeta))
         wabs = amp.T @ sw  # sum_i s_i (|W_ik| + |Z_ik|)
@@ -1615,12 +1694,15 @@ class CharFnSpectral(CharFnOffset):
         tol = self.alias_tol
         if aux is not None:
             n, ntau = aux.phi.shape
-            ns = float(jnp.sum(_unpack(base, aux.y, n)[1]))
+            ns = float(jnp.sum(_scale_abs(base, aux.y, n)))
             tol = max(tol, 8.0 * 2.2e-16 * (1.0 + ns) * ntau)
         return bool(_within(jnp.asarray(err), jnp.sqrt(jnp.asarray(v)), tol))
 
-    def mark_reach(self, offset, design, m, v, V):
+    def mark_reach(self, offset, design, m, v, V, base=Bernoulli(), y=None):
         """Record the effect-shift part of a solved update's reach in the fit's high-water
-        mark, so later updates start on a rung that covers it."""
-        reach = _reach(offset, design, m, v, V, self.kappa)
-        self._mark.value = max(self._mark.value, reach - float(jnp.max(jnp.abs(offset))))
+        mark, so later updates start on a rung that covers it. With `y`, the rows' extent
+        includes their component shifts (`_offset_extent`)."""
+        ext = (float(jnp.max(jnp.abs(jnp.asarray(offset)))) if y is None
+               else _offset_extent(base, y, offset))
+        reach = _reach(ext, design, m, v, V, self.kappa)
+        self._mark.value = max(self._mark.value, reach - ext)

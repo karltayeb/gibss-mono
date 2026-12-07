@@ -9,7 +9,9 @@ out ANALYTICALLY (`response.TwoGroupMarginal`): the per-observation marginal is
     llr_i = log f1(bhat_i; se_i) - log f0(bhat_i; se_i),
 
 so there is no E-step over z in any effect fit -- each per-feature fit is an SER
-on the exact z-marginal via the ordinary glm kernels. The family-specific coupling
+on the exact z-marginal. The marginal is a difference of two logistic cumulants,
+`A(eta + llr) - A(eta)`, so the logistic characteristic-function machinery applies
+row for row (`response.TwoGroupMarginal.softplus_terms`, `cf_spectral`). The family-specific coupling
 (f0/f1 and the llr they induce) is quarantined into engine-refreshed per-row state,
 the same pattern as cox_poisson's Breslow offset: `llr` lives on the family state
 in the slot glm fills with `data.y`, refreshed by `update_mixture_step` whenever
@@ -20,18 +22,29 @@ twogrouplocaljj trio).
 Every approximation, named (details in `notes/twogroup rework.md`):
 
   1. z-marginalization: EXACT (closed form).
-  2. b per feature: GH quadrature on the exact marginal (`glm_ser`), centered at
-     the MM stationary point with the majorizer-Laplace width. The marginal in b
-     is non-log-concave (its curvature `w(eta) - w(eta+llr)` is indefinite;
-     `weight = w(eta)` is the monotone majorizer), so the mode is local and the
-     GH tail captures only mass inside the (conservatively wide) proposal.
-  3. Across effects: gIBSS -- each effect sees the leave-one-out posterior MEAN.
-     `Smoothed(TwoGroupMarginal(), GH(k))` additionally integrates the LOO
-     message as a random offset o ~ N(mean, var) (the only valid smoother here:
-     Taylor needs an exact cumulant curvature, JJ needs Bernoulli).
-  4. f0/f1: generalized EM -- ONE M-step per sweep with plug-in
-     Ez = sigmoid(eta + llr) at the posterior-mean predictor (GH-averaged over
-     the message variance under a Smoothed response, matching the fit).
+  2. b per feature, default (`default_response()`): Gaussian VI, q(b) = N(m, s^2)
+     per feature, by the spectral CF kernel (`CharFnSpectral`): Newton in (m, s) on
+     the Fourier surrogate of E[A(eta + llr + o + x b) - A(eta + o + x b)], with a
+     backtracking line search (the marginal in b is not log-concave: its curvature
+     `w(eta) - w(eta+llr)` is indefinite, so the optimum is local). The ELBO sets
+     the width s: a feature with no information gets s -> prior sd and log BF -> 0.
+     The evidence is a lower bound.
+     Alternative (`response=TwoGroupMarginal()` or `Smoothed(..., GH(k))`): GH
+     quadrature on the exact marginal (`glm_ser`) around the MM stationary point,
+     with the majorizer width `1/sqrt(sum x^2 w(eta))`. The majorizer drops the
+     missing information `Ez(1 - Ez)`, so the proposal is NARROWER than the
+     posterior; when the llr is weak, GH misses mass and the log BF is biased down
+     (by up to ~0.8 nats at order 15 on large sets).
+  3. Across effects: the default integrates the other effects' offset under its
+     moment-matched Gaussian N(mean, var) (gIBSS-GO). `CharFnSpectral(offset_law=
+     "point")` uses the mean only (gIBSS); the exact mixture law (CAVI in Q2) is
+     refused until the E-step below can use it. Under the GH alternative,
+     `Smoothed(TwoGroupMarginal(), GH(k))` is GO by quadrature (the only valid
+     quadrature smoother here: Taylor needs an exact cumulant curvature, JJ needs
+     Bernoulli).
+  4. f0/f1: generalized EM -- ONE M-step per sweep with Ez = E[sigmoid(eta + llr)],
+     averaged over the same offset law the effects use (`offset_rule`: GH over the
+     message variance under GO, the plug-in under the point law).
   5. Intercept: one EM coordinate update per sweep, AFTER the effects. The
      marginal saturates (-> llr as eta -> +inf), so the b0-alone objective is
      maximized on the boundary b0 -> +inf ("everything enriched") and the
@@ -75,6 +88,7 @@ from .engine import (
     subtract_message_index_step,
     to_numpy_state_step,
 )
+from .cf_spectral import CharFnSpectral
 from .linear import LinearData, _empty_effect, update_prior_variance_index_step
 from .response import Smoothed, TwoGroupMarginal
 
@@ -86,6 +100,9 @@ __all__ = [
     "fit_twogroup_susie",
     "fit",
     "compute_Ez",
+    "check_design",
+    "default_response",
+    "offset_rule",
     "log_likelihood",
     "update_effect_index_step",
     "update_intercept_step",
@@ -173,6 +190,44 @@ class TwoGroupFamilyState(glm.GLMFamilyState):
                 "variational expectation operator): use "
                 "Smoothed(TwoGroupMarginal(), GH(k))."
             )
+        sm = _spectral(self)
+        if sm is not None and sm.offset_law == "mixture":
+            raise ValueError(
+                "CharFnSpectral(offset_law='mixture') is not supported for the two-group "
+                "family yet: the f0/f1 and intercept E-step would need E_q[sigmoid(eta + "
+                "llr)] under the exact offset law. Use offset_law='gaussian' (the default, "
+                "gIBSS-GO) or 'point' (gIBSS)."
+            )
+
+
+def default_response():
+    """The two-group default: the spectral CF kernel over b (Gaussian VI per feature, the
+    width set by the ELBO) with the Gaussian offset law for the other effects (gIBSS-GO).
+    A fresh instance per fit: the smoother carries per-fit caches."""
+    return Smoothed(TwoGroupMarginal(), CharFnSpectral(offset_law="gaussian"))
+
+
+def _spectral(fs):
+    """The fit's `CharFnSpectral` smoother, or None."""
+    sm = getattr(fs.response, "smoother", None)
+    return sm if isinstance(sm, CharFnSpectral) else None
+
+
+def check_design(data, response):
+    """Fail early, with the two-group alternative, when the spectral kernel cannot collapse
+    the design: a sparse X must have few distinct values per column (0/1 membership, a
+    dosage). Builds (and caches) the kernel design otherwise."""
+    sm = getattr(response, "smoother", None)
+    if not isinstance(sm, CharFnSpectral):
+        return
+    try:
+        sm.design(data.X, getattr(data, "column_center", None))
+    except ValueError as err:
+        raise ValueError(
+            f"{err} For the two-group family on a sparse continuous design, pass "
+            "response=Smoothed(TwoGroupMarginal(), GH(k)) (gIBSS-GO by quadrature), or a "
+            "dense X."
+        ) from None
 
 
 def _llr(f0, f1, data):
@@ -201,16 +256,27 @@ def compute_Ez(state, include_intercept_var=True):
     the fits see one model."""
     fs = state.family_state
     eta = fs.intercept_value + fs.glm_offset + jnp.asarray(state.total_message.mean)
-    llr = jnp.asarray(fs.llr)
-    if not isinstance(fs.response, Smoothed):
-        return jax.nn.sigmoid(eta + llr)
+    sd, nodes, wts = offset_rule(state, include_intercept_var)
+    return jnp.sum(wts * jax.nn.sigmoid(eta + sd * nodes + jnp.asarray(fs.llr)), axis=0)
+
+
+def offset_rule(state, include_intercept_var=True):
+    """`(sd, nodes, wts)`: the rule the nuisance E-steps average the offset o ~ N(0, ov)
+    with, `E f(eta + o) ~ sum_k wts_k f(eta + sd nodes_k)`, matching the effects' offset
+    law. GH of `quadrature_order` over the message variance (plus the intercept's unless
+    excluded) under the Gaussian law (the spectral default, or a GH smoother); one node
+    at sd = 0, the plug-in, for a plain response or the spectral point law."""
+    fs = state.family_state
+    sm = _spectral(fs)
+    if not isinstance(fs.response, Smoothed) or (sm is not None and sm.offset_law == "point"):
+        return jnp.zeros(()), jnp.zeros((1, 1)), jnp.ones((1, 1))
     ov = glm._offset_var(state, include_intercept_var)
-    order = getattr(fs.response.smoother, "order", fs.quadrature_order)
+    order = fs.quadrature_order if sm is not None else getattr(
+        fs.response.smoother, "order", fs.quadrature_order)
     nodes_np, wts_np = np.polynomial.hermite.hermgauss(order)
-    nodes = jnp.asarray(nodes_np)[:, None]
-    wts = jnp.asarray(wts_np / np.sqrt(np.pi))[:, None]
     sd = jnp.sqrt(2.0 * jnp.maximum(jnp.asarray(ov), 0.0))
-    return jnp.sum(wts * jax.nn.sigmoid(eta + sd * nodes + llr), axis=0)
+    return (sd, jnp.asarray(nodes_np)[:, None],
+            jnp.asarray(wts_np / np.sqrt(np.pi))[:, None])
 
 
 def update_mixture_step(data, state):
@@ -291,6 +357,11 @@ def update_effect_index_step(data, l, state):
     effect = state.single_effects[l]
     fs = state.family_state
     offset = glm._effect_offset(fs, state)  # LOO mean + intercept (+ glm_offset)
+    if _spectral(fs) is not None:
+        new_effect = glm._fit_effect_spectral(
+            data, state, l, offset, effect.prior_variance, y=jnp.asarray(fs.llr)
+        )
+        return replace_effect_in_gibss_state(state, l, new_effect)
     new_effect = glm._fit_effect(
         data, fs, _aux(data, state), offset, effect.prior_variance,
         fs.quadrature_order,
@@ -356,8 +427,10 @@ def initialize_state(
     nullweight=1.0,
 ):
     """Engine state for the two-group family, warm-started by the covariate-free
-    two-group EM. `response` must be TwoGroupMarginal (default) or
-    `Smoothed(TwoGroupMarginal(), GH(k))` for LOO-message offset integration.
+    two-group EM. `response` defaults to `default_response()` (spectral CF kernel,
+    Gaussian offset law); `TwoGroupMarginal()` (plug-in, GH quad over b) and
+    `Smoothed(TwoGroupMarginal(), GH(k))` (Gaussian offset by quadrature) also work, and
+    a sparse X with continuous values needs one of those two.
     Defaults: f0 = PointMass(0) (fixed null), f1 = ash_scale_mixture(bhat, se) --
     a zero-mean scale mixture on ash's data-driven `autoselect_scales` grid, with
     EM-estimated weights (the ash-style non-null effect-size shape). `nullweight`
@@ -365,7 +438,8 @@ def initialize_state(
     conservative; 1.0 = no penalty."""
     f0 = PointMass() if f0 is None else f0
     f1 = ash_scale_mixture(data.bhat, data.se) if f1 is None else f1
-    response = TwoGroupMarginal() if response is None else response
+    response = default_response() if response is None else response
+    check_design(data, response)
     p = data.X.shape[1]
     n = data.bhat.shape[0]
     kw = {

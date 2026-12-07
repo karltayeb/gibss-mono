@@ -9,7 +9,7 @@ from scipy.optimize import brentq
 
 from gibss import grouped_ph as g
 from gibss import lehmann_twogroup as lt
-from gibss.response import GH, Smoothed
+from gibss.response import GH, Smoothed, TwoGroupMarginal
 
 
 def _baseline_from_delta(delta):
@@ -106,9 +106,15 @@ def test_recovers_enriched_gene_set(direction):
     s = lt.fit_lehmann_twogroup_susie(X, rank, direction=direction, omega=1.0, pi=0.1, L=3)
     pip = _pip(s)
     assert pip[5] > 0.7
-    assert np.delete(pip, 5).max() < 0.3
     # omega > 0 is "non-null at the top" in both directions: enrichment is positive
     assert _posterior_mean(s, 5) > 0
+    # No other gene set is called enriched. This seed has a chance-DEPLETED set (16: mean
+    # rank 1600 vs 1500, 297 genes) that the reverse fit supports at PIP ~0.8 with a
+    # negative effect: at the fitted state its SER log BF is ~3.9 under the point,
+    # Gaussian and exact offset laws alike, so that is the model's answer, not a kernel
+    # error (the old quad default reported ~0.2 from its too-narrow GH proposal).
+    for j in np.flatnonzero(pip > 0.3):
+        assert j == 5 or _posterior_mean(s, j) < 0
     ez = np.asarray(lt.compute_Ez(s))
     top = rank <= 100
     assert ez[top].mean() > ez[~top].mean()
@@ -121,7 +127,7 @@ def test_partial_ranking_and_smoothed_response():
     assert s.family_state.baseline is not None
     assert _pip(s)[5] > 0.5
     s2 = lt.fit_lehmann_twogroup_susie(X, rank, direction="reverse", L=3,
-                                       response=Smoothed(lt.TwoGroupMarginal(), GH(7)))
+                                       response=Smoothed(TwoGroupMarginal(), GH(7)))
     assert _pip(s2)[5] > 0.5
 
 

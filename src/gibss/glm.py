@@ -1924,14 +1924,16 @@ def _selfnorm_effect_aux(data, state, l):
 
 
 def _spectral_solve(data, state, keys, offset, design, law, prior_variance, offset_var,
-                    init=None):
+                    init=None, y=None):
     """One `glm_spectral_ser` solve against the effects in `keys` (their Gaussian mixtures
     folded into the CF, plus the homogeneous `offset_var`), on the grid ladder: the first
     rung is sized for `law` (and the fit's reach mark), and the solve climbs a rung while
     the measured aliasing at its solution (`err`, the fine-vs-coarse difference of the
     same sums) exceeds the smoother's `alias_tol`, warm-started from the last solution.
     On a dense design the kernel runs on the Chebyshev-in-x collapse when
-    `dense_kernel="chebyshev"`. Returns `(aux, (m, v, elbo_rel, kl))`."""
+    `dense_kernel="chebyshev"`. `y` overrides the observation leaf (default
+    `_response_aux(data)`; the two-group family passes its llr). Returns `(aux, (m, v,
+    elbo_rel, kl))`."""
     fs = state.family_state
     sm, base = fs.response.smoother, fs.response.base
     ref = sm.ref
@@ -1941,10 +1943,11 @@ def _spectral_solve(data, state, keys, offset, design, law, prior_variance, offs
         for j in keys
     ]
     cbar = getattr(data, "column_center", None)
+    y = _response_aux(data) if y is None else y
     ntau = None
     for _ in range(sm.max_refits + 1):
         aux = sm.build_spectral_aux(
-            base, _response_aux(data), data.X, others, offset, design, law,
+            base, y, data.X, others, offset, design, law,
             offset_var=offset_var, colmean=cbar, keys=keys, ntau=ntau,
         )
         # a dense design's Chebyshev collapse is sized for `law` and re-checked at the
@@ -1957,7 +1960,7 @@ def _spectral_solve(data, state, keys, offset, design, law, prior_variance, offs
                 break
             kd = nxt
         m, v, elbo_rel, kl, err = out
-        sm.mark_reach(offset, design, m, v, aux.V)
+        sm.mark_reach(offset, design, m, v, aux.V, base, y)
         if sm.grid_ok(err, v, aux, base):
             return aux, (m, v, elbo_rel, kl)
         law, init = (m, v), (m, v)
@@ -1968,10 +1971,10 @@ def _spectral_solve(data, state, keys, offset, design, law, prior_variance, offs
     )
 
 
-def _fit_effect_spectral(data, state, l, offset, prior_variance):
+def _fit_effect_spectral(data, state, l, offset, prior_variance, y=None):
     """CAVI-in-Q2 effect update by the spectral kernel (`CharFnSpectral`). The offset
     mean rides in `offset`; the shared and random intercepts' variances fold into the
-    CF."""
+    CF. `y` overrides the observation leaf (see `_spectral_solve`)."""
     fs = state.family_state
     if fs.intercept == "profiled":
         raise ValueError(
@@ -1996,7 +1999,7 @@ def _fit_effect_spectral(data, state, l, offset, prior_variance):
     law = (init[0], jnp.where(warm, var0, 0.0))
     aux, (mu, var, log_bf, kl) = _spectral_solve(
         data, state, keys, offset, design, law, prior_variance,
-        _intercept_ov(state) + _ri_var(state), init=init,
+        _intercept_ov(state) + _ri_var(state), init=init, y=y,
     )
     null = float(spectral_null_loglik(aux, offset, fs.response.base, sm.ref))
     return build_ser_state(mu, var, log_bf, kl, prior_variance, null_log_marginal=null)
