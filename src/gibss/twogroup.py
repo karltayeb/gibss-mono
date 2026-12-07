@@ -107,6 +107,8 @@ __all__ = [
     "OffsetLaw",
     "expect_sigmoid",
     "expect_marginal",
+    "compute_elbo",
+    "TwoGroupELBO",
     "default_response",
     "offset_rule",
     "log_likelihood",
@@ -417,6 +419,62 @@ def update_effect_index_step(data, l, state):
         fs.quadrature_order,
     )
     return replace_effect_in_gibss_state(state, l, new_effect)
+
+
+class TwoGroupELBO(NamedTuple):
+    """The additive pieces of the two-group collapsed ELBO (nats): `elbo =
+    expected_loglik - kl + log_prior_b0`; `expected_loglik` includes `sum_i log f0(y_i)`
+    (`base_measure`)."""
+
+    elbo: float
+    expected_loglik: float
+    kl: float
+    log_prior_b0: float
+    base_measure: float
+
+
+def compute_elbo(data, state, *, return_breakdown=False):
+    """The collapsed ELBO of a fitted two-group state, z summed out exactly:
+
+        F = sum_i E_q[A(psi_i + llr_i) - A(psi_i) + log f0(y_i)] - sum_l KL(q_l || g_l)
+            + (nullweight - 1) log sigmoid(-b0),
+
+    `psi_i = b0 + glm_offset_i + sum_l x_i b_l`. Every effect is integrated under its exact
+    Gaussian-mixture law (`CharFnSpectral.sigmoid_law`, the CF identity for the cumulant,
+    `expect_marginal`), whatever law the fit used, so fits under the point, Gaussian and
+    mixture laws are scored by the same functional. b0 is a point: like f0 and f1 it is a
+    parameter the fit maximizes (`estimate_intercept`), and the ashr `nullweight` penalty
+    is its log prior. `intercept_var` (the M-step curvature) does not enter.
+
+    Exact up to the CF quadrature (1e-10 against enumeration). Returns the ELBO as a float,
+    or a `TwoGroupELBO` with `return_breakdown=True`."""
+    fs = state.family_state
+    if not hasattr(fs.f0, "log_likelihood_nm"):
+        raise TypeError(
+            "compute_elbo needs a per-row null density f0.log_likelihood_nm (the two-group "
+            f"and Beta two-group families); got f0={type(fs.f0).__name__}."
+        )
+    effects = [
+        (jnp.asarray(e.alpha), jnp.asarray(e.mu), jnp.asarray(e.var))
+        for e in state.single_effects
+    ]
+    colmean = getattr(data, "column_center", None)
+    sm = CharFnSpectral()
+    phi, tau, w1, zmax, cv, edge = sm.sigmoid_law(
+        data.X, effects, sm.design(data.X, colmean), colmean=colmean
+    )
+    law = OffsetLaw(phi=phi, tau=tau, w1=w1, zmax=zmax, cv=cv, edge=edge)
+    eta = fs.intercept_value + fs.glm_offset + jnp.asarray(state.total_message.mean)
+    eta = jnp.broadcast_to(jnp.asarray(eta, dtype=float), (data.bhat.shape[0],))
+    marginal = float(jnp.sum(expect_marginal(law, eta, jnp.asarray(fs.llr))))
+    base_measure = float(jnp.sum(fs.f0.log_likelihood_nm(data.bhat, data.se)))
+    kl = float(sum(float(e.kl) for e in state.single_effects))
+    log_prior = float((fs.nullweight - 1.0) * jax.nn.log_sigmoid(-fs.intercept_value))
+    expected = marginal + base_measure
+    elbo = expected - kl + log_prior
+    if return_breakdown:
+        return TwoGroupELBO(elbo, expected, kl, log_prior, base_measure)
+    return elbo
 
 
 def log_likelihood(data, state):

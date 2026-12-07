@@ -155,6 +155,46 @@ def test_dense_sparse_centered_parity(binary, response):
     np.testing.assert_allclose(np.asarray(ad.alpha), np.asarray(asp.alpha), atol=1e-5)
 
 
+def test_compute_elbo_matches_enumeration_and_rises():
+    """`compute_elbo` is the collapsed ELBO under the exact mixture law: on a tiny problem
+    it matches the enumerated product mixture (z summed out, each component's Gaussian
+    integrated by a fine trapezoid rule); along a fit it never decreases."""
+    import itertools
+
+    rng = np.random.default_rng(3)
+    n, p = 60, 4
+    X = (rng.random((n, p)) < 0.3).astype(float)
+    z = rng.random(n) < 1 / (1 + np.exp(-(-1.5 + 2.0 * X[:, 1])))
+    bhat = np.where(z, rng.normal(0, 3, n), 0) + rng.normal(size=n)
+    se = np.ones(n)
+    kw = dict(f0=PointMass(), f1=Normal(scale=3.0, estimate_scale=True), L=2,
+              response=Smoothed(TwoGroupMarginal(), CharFnSpectral(offset_law="mixture")),
+              nullweight=3.0)
+    st = _fit(X, bhat, se, max_iter=5, **kw)
+    data = TG.prep_data(X, bhat=bhat, se=se)
+    br = TG.compute_elbo(data, st, return_breakdown=True)
+    fs = st.family_state
+    Xt, llr = np.asarray(data.X), np.asarray(fs.llr)
+    eta0 = fs.intercept_value + np.asarray(fs.glm_offset)
+    t = np.linspace(-14.0, 14.0, 4001)
+    w_t = np.exp(-t**2) * (t[1] - t[0]) / np.sqrt(np.pi)
+    marginal = 0.0
+    for combo in itertools.product(range(p), repeat=2):
+        w, m, v = 1.0, eta0 + np.zeros(n), np.zeros(n)
+        for e, j in zip(st.single_effects, combo):
+            w *= float(e.alpha[j])
+            m = m + Xt[:, j] * float(e.mu[j])
+            v = v + Xt[:, j] ** 2 * float(e.var[j])
+        q = m[:, None] + np.sqrt(2 * v)[:, None] * t
+        marginal += w * ((np.logaddexp(0, q + llr[:, None]) - np.logaddexp(0, q)) @ w_t).sum()
+    base = float(np.sum(fs.f0.log_likelihood_nm(bhat, se)))
+    kl = sum(float(e.kl) for e in st.single_effects)
+    prior = 2.0 * np.log(1 / (1 + np.exp(fs.intercept_value)))
+    np.testing.assert_allclose(br.elbo, marginal + base - kl + prior, atol=1e-9)
+    trace = [TG.compute_elbo(data, _fit(X, bhat, se, max_iter=k, **kw)) for k in range(1, 7)]
+    assert np.all(np.diff(trace) > -1e-9)
+
+
 def test_exact_offset_law_fit_agrees_with_gaussian_offset():
     """offset_law="mixture": CAVI in Q2 for the effects, and the f0/f1 / intercept E-step
     under the same exact law (the CF of every effect's mixture). Close to GO on this
