@@ -121,6 +121,17 @@ def test_recovers_enriched_gene_set(direction):
     assert np.isfinite(lt.log_likelihood(lt.prep_data(X, rank, direction=direction), s))
 
 
+def test_exact_offset_law():
+    """The mixture offset law runs end to end (exact CF in the baseline E-step)."""
+    from gibss.cf_spectral import CharFnSpectral
+
+    X, rank = _sim()
+    s = lt.fit_lehmann_twogroup_susie(
+        X, rank, direction="forward", L=3,
+        response=Smoothed(TwoGroupMarginal(), CharFnSpectral(offset_law="mixture")))
+    assert _pip(s)[5] > 0.9
+
+
 def test_partial_ranking_and_smoothed_response():
     X, rank = _sim()
     s = lt.fit_lehmann_twogroup_susie(X, rank, top_k=500, direction="reverse", L=3)

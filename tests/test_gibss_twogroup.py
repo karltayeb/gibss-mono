@@ -155,6 +155,27 @@ def test_dense_sparse_centered_parity(binary, response):
     np.testing.assert_allclose(np.asarray(ad.alpha), np.asarray(asp.alpha), atol=1e-5)
 
 
+def test_exact_offset_law_fit_agrees_with_gaussian_offset():
+    """offset_law="mixture": CAVI in Q2 for the effects, and the f0/f1 / intercept E-step
+    under the same exact law (the CF of every effect's mixture). Close to GO on this
+    problem, as expected; compute_Ez needs the data to build the CF."""
+    X, bhat, se = _sim(0)
+    fits = {law: _fit(X, bhat, se, L=3, response=Smoothed(
+                TwoGroupMarginal(), CharFnSpectral(offset_law=law)))
+            for law in ("gaussian", "mixture")}
+    go, ex = fits["gaussian"], fits["mixture"]
+    assert _feat_pip(ex, CAUSAL) > 0.99
+    assert abs(ex.family_state.intercept_value - go.family_state.intercept_value) < 0.01
+    assert abs(ex.family_state.f1.scale - go.family_state.f1.scale) < 0.01
+    np.testing.assert_allclose(np.asarray(ex.alpha), np.asarray(go.alpha), atol=0.02)
+    with pytest.raises(ValueError, match="data="):
+        TG.compute_Ez(ex)
+    data = TG.prep_data(X, bhat=bhat, se=se)
+    ez = np.asarray(TG.compute_Ez(ex, data=data))
+    assert np.all((ez > 0) & (ez < 1))
+    np.testing.assert_allclose(ez, np.asarray(TG.compute_Ez(go)), atol=0.02)
+
+
 def test_sparse_continuous_design_needs_gh_response():
     _, Xs, bhat, se = _sparse_sim(False)
     with pytest.raises(ValueError, match="GH"):
@@ -304,9 +325,7 @@ def test_invalid_configurations_raise():
         TG.initialize_state(data, family_state_kwargs={"intercept": "null"})
     with pytest.raises(ValueError, match="Smoothed"):
         TG.initialize_state(data, response=TwoGroupMarginal(), family_state_kwargs={"kernel": "vi"})
-    with pytest.raises(ValueError, match="mixture"):
-        TG.initialize_state(
-            data, response=Smoothed(TwoGroupMarginal(), CharFnSpectral(offset_law="mixture")))
+
     with pytest.raises(ValueError, match="TwoGroupMarginal"):
         from gibss.response import Bernoulli
         TG.initialize_state(data, response=Bernoulli())

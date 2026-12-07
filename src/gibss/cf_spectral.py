@@ -1620,22 +1620,72 @@ class CharFnSpectral(CharFnOffset):
             # the plug-in: every offset (the effects' AND the intercept's) at its mean
             zero = jnp.zeros(n)
             return SpectralAux(y, jnp.ones((n, tau.shape[0]), jnp.complex128), zero, tau, wq, psi)
+        phi, V = self.mixture_cf(base, y, X, effects, design, tau, wq, psi,
+                                 offset_var=offset_var, colmean=colmean, keys=keys,
+                                 cache=memo)
+        return SpectralAux(y, phi, V, tau, wq, psi)
+
+    def mixture_cf(self, base, y, X, effects, design, tau, wq, psi, offset_var=0.0,
+                   colmean=None, keys=None, cache=None):
+        """`(phi, V)`: the zero-mean CF (n, ntau) of the exact offset law of `effects`
+        (each `(alpha, mu, var)` over `X`) plus `N(0, offset_var)`, and its per-row
+        variance, on the grid `tau`, by the factor path the design calls for (the level
+        collapse, the Chebyshev collapse of a dense design, or the exact per-entry
+        factor). `keys` / `cache` memoize the per-effect factors (`_FactorCache`)."""
+        n = X.shape[0]
         level = isinstance(design, LevelDesign)
-        if sparse:
+        if isinstance(X, jsparse.BCOO):
             phi, _, V = offset_cf_sparse(
                 X, effects, tau, n=n, offset_var=offset_var, colmean=colmean,
-                keys=keys, cache=memo, factor=_level_factor_fn(design) if level else None,
+                keys=keys, cache=cache, factor=_level_factor_fn(design) if level else None,
             )
-        else:
-            eff = [(X,) + tuple(e) for e in effects]
-            factor = None
-            if isinstance(design, DenseDesign) and self.dense_kernel == "chebyshev":
-                factor = self._cheb_factor_fn(design, base, y, tau, wq, psi)
-            elif level:
-                factor = _level_factor_fn(design)
-            phi, _, V = offset_cf(eff, tau, n=n, offset_var=offset_var, keys=keys,
-                                  cache=memo, factor=factor)
-        return SpectralAux(y, phi, V, tau, wq, psi)
+            return phi, V
+        eff = [(X,) + tuple(e) for e in effects]
+        factor = None
+        if isinstance(design, DenseDesign) and self.dense_kernel == "chebyshev":
+            factor = self._cheb_factor_fn(design, base, y, tau, wq, psi)
+        elif level:
+            factor = _level_factor_fn(design)
+        phi, _, V = offset_cf(eff, tau, n=n, offset_var=offset_var, keys=keys,
+                              cache=cache, factor=factor)
+        return phi, V
+
+    def sigmoid_law(self, X, effects, design, offset_var=0.0, colmean=None, kappa=8.0,
+                    decay=36.0):
+        """The exact offset law for expectations of the logistic function, `E sigma(z_i +
+        o_i)` with `o` the zero-mean offset of `effects` (+ `N(0, offset_var)`), against
+        the point-mass reference:
+
+            E sigma(z + o) = sigma(z) + (1/pi) INT_0^inf Im[e^{itz} (phi(t) - 1)] / t
+                             * ghat(t) dt,
+
+        the z-derivative of the module identity (`ghat` the logistic kernel). Returns
+        `(phi, tau, w1, zmax)`: the CF on the grid, the trapezoid weights `wq ghat / t`
+        (0 at t = 0, where the integrand vanishes), and the half-range beyond which the
+        residual is below `e^{-decay}` and `sigma(z)` is returned instead.
+
+        The residual decays like `e^{-(|z| - R)}` outside the offset's reach `R` (every
+        effect's largest shift, twice for the centering, plus `kappa` sd), so `zmax = R +
+        decay` and a period of `2.2 zmax` keeps every aliased image below the same
+        bound, whatever `z` is (the grid does not depend on the llr). Uncached: the
+        E-step's grid is its own, and caching it would evict the effect updates'
+        factors."""
+        n = X.shape[0]
+        u = _umax(design)
+        shift, var = 0.0, float(jnp.max(jnp.asarray(offset_var) + jnp.zeros(())))
+        for alpha, mu, v in effects:
+            live = jnp.asarray(alpha) > 1e-10
+            shift += 2.0 * float(jnp.max(jnp.where(live, u * jnp.abs(jnp.asarray(mu)), 0.0)))
+            var += float(jnp.max(jnp.where(live, u * u * jnp.asarray(v), 0.0)))
+        zmax = shift + kappa * math.sqrt(var) + decay
+        ref = Reference("null")
+        Tmax = ref.tail_Tmax(self.tol)
+        ntau = ladder_ntau(math.ceil(2.2 * zmax * Tmax / (2.0 * math.pi)) + 1)
+        tau, wq, psi = ref.grid(Tmax, ntau)
+        phi, _ = self.mixture_cf(Bernoulli(), jnp.zeros(n), X, effects, design, tau, wq,
+                                 psi, offset_var=offset_var, colmean=colmean)
+        _, w1, _ = _weights(tau, wq, psi)
+        return phi, tau, w1, zmax
 
     def _cheb_factor_fn(self, design, base, y, tau, wq, psi):
         """The factor builder for `offset_cf` on a dense design: the smallest ladder N

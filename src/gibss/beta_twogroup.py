@@ -206,17 +206,17 @@ def _phi_of(lam, form):
     return float(np.log(lam) - np.log1p(-lam))
 
 
-def _offset_rule(state, b0_free):
-    """(rest, sd, nodes, wts) for the prior p_i(b0) = sum_k wts_k sigmoid(b0 + rest_i +
-    sd_i nodes_k): GH over o ~ N(0, ov) under a Smoothed response (the intercept's own
-    variance excluded when b0 is free), one node at sd = 0 (the plug-in) otherwise."""
+def _offset_rule(data, state, b0_free):
+    """`(rest, law)` for the prior p_i(b0) = E sigmoid(b0 + rest_i + o_i): `law` the fit's
+    offset law (`twogroup.offset_rule`; the intercept's own variance excluded when b0 is
+    free)."""
     fs = state.family_state
     rest = jnp.asarray(fs.glm_offset + jnp.asarray(state.total_message.mean), dtype=float)
-    return (rest,) + twogroup.offset_rule(state, include_intercept_var=not b0_free)
+    return rest, twogroup.offset_rule(state, include_intercept_var=not b0_free, data=data)
 
 
-def _prior(b0, rest, sd, nodes, wts):
-    return jnp.sum(wts * jax.nn.sigmoid(b0 + rest + sd * nodes), axis=0)
+def _prior(b0, rest, law):
+    return twogroup.expect_sigmoid(law, b0 + rest)
 
 
 def _log_f1(spec, q, u):
@@ -233,8 +233,8 @@ def _log_f1(spec, q, u):
     return jax.nn.logsumexp(jax.nn.log_softmax(q)[None, :] + comps, axis=1)
 
 
-def _nuisance_objective(q, spec, u, rest, sd, nodes, wts, penalty):
-    pr = _prior(q[0], rest, sd, nodes, wts)
+def _nuisance_objective(q, spec, u, rest, law, penalty):
+    pr = _prior(q[0], rest, law)
     # log(1 - p + p f1) = log1p(p (f1 - 1)), stable for f1 near 1
     ll = jnp.sum(jnp.log1p(pr * jnp.expm1(_log_f1(spec, q[1:], u))))
     return ll + penalty * jax.nn.log_sigmoid(-q[0])
@@ -279,15 +279,14 @@ def update_nuisance_step(data, state):
     free = [bool(fs.estimate_intercept), *f1._free()]
     if not any(free):
         return state
-    rest, sd, nodes, wts = _offset_rule(state, free[0])
-    args = (jnp.asarray(data.bhat, dtype=float), rest, sd, nodes, wts,
-            float(fs.nullweight - 1.0))
+    rest, law = _offset_rule(data, state, free[0])
+    args = (jnp.asarray(data.bhat, dtype=float), rest, law, float(fs.nullweight - 1.0))
     q0 = np.concatenate([[float(fs.intercept_value)], f1._pack()])
     q = _maximize(f1._spec(), args, q0, free)
     b0 = float(q[0])
     f1 = f1._unpack(q[1:])
     llr = twogroup._llr(fs.f0, f1, data)
-    pr = _prior(b0, rest, sd, nodes, wts)
+    pr = _prior(b0, rest, law)
     v0 = 1.0 / max(float(jnp.sum(pr * (1.0 - pr))), 1e-8)
     new = {"f1": f1, "llr": llr}
     if free[0]:

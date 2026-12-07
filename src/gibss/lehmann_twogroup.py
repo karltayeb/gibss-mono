@@ -139,15 +139,14 @@ def _hazard_mixture(theta, ez):
 
 
 @partial(jax.jit, static_argnames=("max_iter",))
-def _inner_em(ctx, theta, eta, sd, nodes, wts, llr0, max_iter, tol):
+def _inner_em(ctx, theta, eta, law, llr0, max_iter, tol):
     """Inner EM in the baseline at fixed eta, compiled as one loop. E-step:
-    Ez = sum_k wts_k sigmoid(eta + sd nodes_k + llr) (one node with sd = 0 is the
-    plug-in; GH nodes average over the message-variance offset, as `compute_Ez` does
-    under a Smoothed response). M-step: the grouped-PH profile (exact, the per-row
+    Ez = E sigmoid(eta + o + llr) under the fit's offset law (`twogroup.offset_rule`, as
+    `compute_Ez` does). M-step: the grouped-PH profile (exact, the per-row
     hazard mixture is the complete-data likelihood). Stops when max |d llr| < tol."""
 
     def ez_of(llr):
-        return jnp.sum(wts * jax.nn.sigmoid(eta + sd * nodes + llr), axis=0)
+        return twogroup.expect_sigmoid(law, eta + llr)
 
     def step(carry):
         llr, _, _, it = carry
@@ -169,8 +168,8 @@ def _profile_baseline(data, state):
     fs = state.family_state
     eta = fs.intercept_value + fs.glm_offset + jnp.asarray(state.total_message.mean)
     eta = jnp.broadcast_to(jnp.asarray(eta, dtype=float), (data.grouped.bin_of.shape[0],))
-    sd, nodes, wts = twogroup.offset_rule(state)
-    llr, base, _, _ = _inner_em(data.grouped, fs.theta, eta, sd, nodes, wts,
+    law = twogroup.offset_rule(state, data=data)
+    llr, base, _, _ = _inner_em(data.grouped, fs.theta, eta, law,
                                 jnp.asarray(fs.llr), fs.inner_max_iter, fs.inner_tol)
     return replace(state, family_state=replace(fs, llr=llr, baseline=base))
 

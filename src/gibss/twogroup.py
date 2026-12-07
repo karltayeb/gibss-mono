@@ -37,14 +37,18 @@ Every approximation, named (details in `notes/twogroup rework.md`):
      (by up to ~0.8 nats at order 15 on large sets).
   3. Across effects: the default integrates the other effects' offset under its
      moment-matched Gaussian N(mean, var) (gIBSS-GO). `CharFnSpectral(offset_law=
-     "point")` uses the mean only (gIBSS); the exact mixture law (CAVI in Q2) is
-     refused until the E-step below can use it. Under the GH alternative,
+     "point")` uses the mean only (gIBSS); `offset_law="mixture"` the exact product of
+     the effects' Gaussian mixtures (CAVI in Q2), in the effects and in the E-step
+     below alike. Under the GH alternative,
      `Smoothed(TwoGroupMarginal(), GH(k))` is GO by quadrature (the only valid
      quadrature smoother here: Taylor needs an exact cumulant curvature, JJ needs
      Bernoulli).
-  4. f0/f1: generalized EM -- ONE M-step per sweep with Ez = E[sigmoid(eta + llr)],
-     averaged over the same offset law the effects use (`offset_rule`: GH over the
-     message variance under GO, the plug-in under the point law).
+  4. f0/f1: generalized EM -- ONE M-step per sweep with Ez = E[sigmoid(eta + o +
+     llr)], averaged over the same offset law the effects use (`offset_rule`: the
+     plug-in under the point law, GH over the message variance under GO, the CF
+     identity E sigma(z + o) = sigma(z) + (1/pi) INT Im[e^{itz}(phi - 1)]/t ghat dt
+     under the mixture law). The intercept's M-step averages its fitted rate the same
+     way.
   5. Intercept: one EM coordinate update per sweep, AFTER the effects. The
      marginal saturates (-> llr as eta -> +inf), so the b0-alone objective is
      maximized on the boundary b0 -> +inf ("everything enriched") and the
@@ -68,7 +72,7 @@ calibration). See `TwoGroupFamilyState.nullweight`.
 from __future__ import annotations
 
 from dataclasses import dataclass, replace
-from typing import Any
+from typing import Any, NamedTuple
 
 import jax
 import jax.numpy as jnp
@@ -100,6 +104,8 @@ __all__ = [
     "fit_twogroup_susie",
     "fit",
     "compute_Ez",
+    "OffsetLaw",
+    "expect_sigmoid",
     "check_design",
     "default_response",
     "offset_rule",
@@ -190,14 +196,6 @@ class TwoGroupFamilyState(glm.GLMFamilyState):
                 "variational expectation operator): use "
                 "Smoothed(TwoGroupMarginal(), GH(k))."
             )
-        sm = _spectral(self)
-        if sm is not None and sm.offset_law == "mixture":
-            raise ValueError(
-                "CharFnSpectral(offset_law='mixture') is not supported for the two-group "
-                "family yet: the f0/f1 and intercept E-step would need E_q[sigmoid(eta + "
-                "llr)] under the exact offset law. Use offset_law='gaussian' (the default, "
-                "gIBSS-GO) or 'point' (gIBSS)."
-            )
 
 
 def default_response():
@@ -247,36 +245,77 @@ def _aux(data, state, include_intercept_var=True):
     return llr, glm._offset_var(state, include_intercept_var)
 
 
-def compute_Ez(state, include_intercept_var=True):
-    """Posterior enrichment probability E[z_i | bhat, eta] = sigmoid(eta_i + llr_i).
-
-    Plug-in at the posterior-mean predictor; under a Smoothed response the
-    plug-in is replaced by the GH average over the message-variance offset
-    o ~ N(0, ov) -- the same integration the effect fits use, so the E-step and
-    the fits see one model."""
+def compute_Ez(state, include_intercept_var=True, data=None):
+    """Posterior non-null probability E[z_i | data] = E_q[sigmoid(eta_i + o_i + llr_i)],
+    eta the posterior-mean predictor and o the zero-mean offset under the fit's offset
+    law (`offset_rule`): the plug-in for a plain response or the point law, GH over the
+    message variance under the Gaussian law, the exact CF under the mixture law. The
+    E-step and the effect fits see one model. `data` is needed under the mixture law
+    (the offset's CF is built from the design)."""
     fs = state.family_state
     eta = fs.intercept_value + fs.glm_offset + jnp.asarray(state.total_message.mean)
-    sd, nodes, wts = offset_rule(state, include_intercept_var)
-    return jnp.sum(wts * jax.nn.sigmoid(eta + sd * nodes + jnp.asarray(fs.llr)), axis=0)
+    law = offset_rule(state, include_intercept_var, data)
+    return expect_sigmoid(law, eta + jnp.asarray(fs.llr))
 
 
-def offset_rule(state, include_intercept_var=True):
-    """`(sd, nodes, wts)`: the rule the nuisance E-steps average the offset o ~ N(0, ov)
-    with, `E f(eta + o) ~ sum_k wts_k f(eta + sd nodes_k)`, matching the effects' offset
-    law. GH of `quadrature_order` over the message variance (plus the intercept's unless
-    excluded) under the Gaussian law (the spectral default, or a GH smoother); one node
-    at sd = 0, the plug-in, for a plain response or the spectral point law."""
+class OffsetLaw(NamedTuple):
+    """How the nuisance E-steps average over the zero-mean offset o: `E sigma(z + o)`
+    (`expect_sigmoid`). GH form, `sum_k wts_k sigma(z + sd nodes_k)` (`sd` (n,) or a
+    scalar; one node at sd = 0 is the plug-in); or, with `phi` set, the CF form of the
+    exact law (`CharFnSpectral.sigmoid_law`): `sigma(z)` plus the Fourier residual on the
+    grid `tau` with weights `w1`, for `|z| <= zmax` (beyond, the residual is below
+    roundoff). A pytree, so it passes through jitted objectives."""
+
+    sd: Any = None
+    nodes: Any = None
+    wts: Any = None
+    phi: Any = None
+    tau: Any = None
+    w1: Any = None
+    zmax: Any = None
+
+
+def expect_sigmoid(law, z):
+    """`E sigma(z_i + o_i)` per row under `law` (`OffsetLaw`); `z` (n,)."""
+    z = jnp.asarray(z)
+    if law.phi is None:
+        return jnp.sum(law.wts * jax.nn.sigmoid(z + law.sd * law.nodes), axis=0)
+    zc = jnp.clip(z, -law.zmax, law.zmax)  # keeps the phases bounded off the window
+    phase = jnp.exp(1j * law.tau[None, :] * zc[:, None])
+    resid = (jnp.imag(phase * (law.phi - 1.0)) @ law.w1) / jnp.pi
+    return jax.nn.sigmoid(z) + jnp.where(jnp.abs(z) <= law.zmax, resid, 0.0)
+
+
+def offset_rule(state, include_intercept_var=True, data=None):
+    """The `OffsetLaw` the nuisance E-steps average the offset with, matching the effects'
+    offset law: the plug-in (one node at sd = 0) for a plain response or the spectral
+    point law; GH of `quadrature_order` over the message variance (plus the intercept's
+    unless excluded) under the Gaussian law (the spectral default, or a GH smoother); the
+    exact CF of all L effects' mixtures (+ the intercept's N(0, v0) unless excluded) under
+    the spectral mixture law, which needs `data`."""
     fs = state.family_state
     sm = _spectral(fs)
     if not isinstance(fs.response, Smoothed) or (sm is not None and sm.offset_law == "point"):
-        return jnp.zeros(()), jnp.zeros((1, 1)), jnp.ones((1, 1))
+        return OffsetLaw(jnp.zeros(()), jnp.zeros((1, 1)), jnp.ones((1, 1)))
+    if sm is not None and sm.offset_law == "mixture":
+        if data is None:
+            raise ValueError(
+                "the mixture offset law builds the offset's CF from the design: pass data= "
+                "(compute_Ez(state, data=data))."
+            )
+        colmean = getattr(data, "column_center", None)
+        effects = [(e.alpha, e.mu, e.var) for e in state.single_effects]
+        ov = glm._nuisance_var(fs) if include_intercept_var else 0.0
+        phi, tau, w1, zmax = sm.sigmoid_law(
+            data.X, effects, sm.design(data.X, colmean), offset_var=ov, colmean=colmean)
+        return OffsetLaw(phi=phi, tau=tau, w1=w1, zmax=zmax)
     ov = glm._offset_var(state, include_intercept_var)
     order = fs.quadrature_order if sm is not None else getattr(
         fs.response.smoother, "order", fs.quadrature_order)
     nodes_np, wts_np = np.polynomial.hermite.hermgauss(order)
     sd = jnp.sqrt(2.0 * jnp.maximum(jnp.asarray(ov), 0.0))
-    return (sd, jnp.asarray(nodes_np)[:, None],
-            jnp.asarray(wts_np / np.sqrt(np.pi))[:, None])
+    return OffsetLaw(sd, jnp.asarray(nodes_np)[:, None],
+                     jnp.asarray(wts_np / np.sqrt(np.pi))[:, None])
 
 
 def update_mixture_step(data, state):
@@ -287,7 +326,7 @@ def update_mixture_step(data, state):
     single step per sweep. Distributions that estimate nothing return themselves,
     so a fixed f0 (e.g. PointMass) is simply never touched."""
     fs = state.family_state
-    ez = compute_Ez(state)
+    ez = compute_Ez(state, data=data)
     f0 = fs.f0.update_nm(data.bhat, data.se, 1.0 - ez)
     f1 = fs.f1.update_nm(data.bhat, data.se, ez)
     if f0 is fs.f0 and f1 is fs.f1:
@@ -317,12 +356,15 @@ def estimate_intercept(data, state):
     total_mean = jnp.asarray(state.total_message.mean) + fs.glm_offset
     # mean-field self-exclusion: the intercept's own variance stays out of its
     # E-step (matches glm.estimate_intercept's ov handling)
-    ez = compute_Ez(state, include_intercept_var=False)
+    law = offset_rule(state, include_intercept_var=False, data=data)
+    ez = expect_sigmoid(law, fs.intercept_value + total_mean + jnp.asarray(fs.llr))
     penalty = fs.nullweight - 1.0
 
     def mstep(s):
         c, it = s
-        mu = jax.nn.sigmoid(c + total_mean)
+        # the fitted rate under the same offset law (the expected complete-data score);
+        # the curvature below stays the plug-in's, a valid Newton direction
+        mu = expect_sigmoid(law, c + total_mean)
         s0 = jax.nn.sigmoid(c)  # base rate of a pseudo-null observation (no effects)
         g = jnp.sum(ez - mu) - penalty * s0
         h = jnp.maximum(
