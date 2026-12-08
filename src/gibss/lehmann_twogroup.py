@@ -65,7 +65,7 @@ from .grouped_ph import (
     prepare_grouped_context,
     solve_baseline,
 )
-from .linear import LinearData, _empty_effect, update_prior_variance_index_step
+from .linear import LinearData, _empty_effect
 
 __all__ = [
     "LehmannData",
@@ -224,8 +224,7 @@ def default_schedule() -> Schedule:
     return Schedule(
         effect_update=(
             subtract_message_index_step,
-            twogroup.update_effect_index_step,
-            update_prior_variance_index_step,
+            twogroup.update_effect_index_step,  # the prior variance included
             add_message_index_step,
         ),
         after_sweep=(update_baseline_step,),

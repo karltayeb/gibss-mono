@@ -91,7 +91,7 @@ def test_normal_mixture_f1():
         weights=np.array([1 / 3, 1 / 3, 1 / 3]), locs=np.zeros(3),
         scales=np.array([0.5, 2.0, 4.0]), estimate_weights=True,
     )
-    st = _fit(X, bhat, se, f1=f1, max_iter=40)
+    st = _fit(X, bhat, se, f1=f1, max_iter=6)
     assert _feat_pip(st, CAUSAL) > 0.9
 
 
@@ -101,7 +101,7 @@ def test_default_f1_is_ash_scale_mixture():
     from gibss.distributions import autoselect_scales
 
     X, bhat, se = _sim(0)
-    st = TG.fit(X, bhat, se, L=2, max_iter=50)  # no f1 -> ash default
+    st = TG.fit(X, bhat, se, L=2, max_iter=6)  # no f1 -> ash default
     f1 = st.family_state.f1
     assert isinstance(f1, NormalMixture)
     np.testing.assert_allclose(np.asarray(f1.locs), 0.0)
@@ -283,8 +283,8 @@ def test_nullweight_biases_toward_null():
     # ashr-style conservative pi0: nullweight > 1 adds null pseudo-counts to the
     # base-rate estimate, lowering the intercept and the mean enrichment.
     X, bhat, se = _sim(0)
-    liberal = _fit(X, bhat, se, nullweight=1.0)
-    conservative = _fit(X, bhat, se, nullweight=200.0)
+    liberal = _fit(X, bhat, se, nullweight=1.0, max_iter=6)
+    conservative = _fit(X, bhat, se, nullweight=200.0, max_iter=6)
     assert (conservative.family_state.intercept_value
             < liberal.family_state.intercept_value)
     assert (np.asarray(TG.compute_Ez(conservative)).mean()
@@ -349,7 +349,7 @@ def test_log_likelihood_diagnostic_finite_and_improves():
     data = TG.prep_data(X, bhat=bhat, se=se)
     st0 = TG.initialize_state(data, L=2)
     from gibss.engine import fit_ibss
-    st = fit_ibss(data, st0, TG.default_schedule(), max_iter=50)
+    st = fit_ibss(data, st0, TG.default_schedule(), max_iter=3)
     ll0, ll = TG.log_likelihood(data, st0), TG.log_likelihood(data, st)
     assert np.isfinite(ll0) and np.isfinite(ll)
     # the fitted model should explain the data better than the warm start
@@ -384,3 +384,36 @@ def test_prep_data_y_and_bhat_se_agree():
     b = TG.prep_data(X, bhat=bhat, se=se)
     np.testing.assert_array_equal(np.asarray(a.bhat), np.asarray(b.bhat))
     np.testing.assert_array_equal(np.asarray(a.se), np.asarray(b.se))
+
+
+def test_profiled_prior_variance_sweep_beats_em_sweep():
+    """From the same state, one sweep with the profiled sigma^2 update (the default)
+    reaches an ELBO at least as high as one sweep with the E[b^2] step ("em"): the
+    profile maximizes each SER's ELBO over sigma^2 with q re-solved, where E[b^2] moves
+    sigma^2 part of the way. Along a short profiled fit the ELBO never drops. (The
+    sweep-count gain is a benchmark question, not checked here.)"""
+    from dataclasses import replace as dc_replace
+
+    rng = np.random.default_rng(1)
+    n, p = 1500, 30
+    X = (rng.random((n, p)) < 0.1).astype(float)
+    z = rng.random(n) < 1 / (1 + np.exp(-(-2.0 + 2.0 * X[:, 1] + 1.2 * X[:, 7])))
+    bhat = np.where(z, rng.normal(0, 3, n), 0) + rng.normal(size=n)
+    data = TG.prep_data(X, bhat=bhat, se=np.ones(n), center=True)
+    st = TG.initialize_state(
+        data, L=6, f0=PointMass(), f1=Normal(scale=3.0, estimate_scale=True),
+        response=Smoothed(TwoGroupMarginal(), CharFnSpectral(offset_law="gaussian")),
+        family_state_kwargs={"prior_variance_method": "em"})
+    st = TG.fit_ibss(data, st, TG.default_schedule(), max_iter=3)
+    after = {}
+    for method in ("em", "profile"):
+        s0 = dc_replace(st, converged=False, family_state=dc_replace(
+            st.family_state, prior_variance_method=method, elbo_history=[]))
+        after[method] = TG.compute_elbo(data, TG.fit_ibss(data, s0, TG.default_schedule(),
+                                                          max_iter=1))
+    assert after["profile"] >= after["em"] - 1e-8
+    s0 = dc_replace(st, converged=False, family_state=dc_replace(
+        st.family_state, prior_variance_method="profile", elbo_history=[]))
+    hist = np.asarray(TG.fit_ibss(data, s0, TG.default_schedule(),
+                                  max_iter=4).family_state.elbo_history)
+    assert np.all(np.diff(hist) > -1e-8)

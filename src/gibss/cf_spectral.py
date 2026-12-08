@@ -140,6 +140,8 @@ __all__ = [
     "cheb_factor_tail",
     "dense_design",
     "glm_spectral_ser",
+    "glm_spectral_ser_profiled",
+    "ser_profile_value",
     "grid_error",
     "ladder_ntau",
     "level_design",
@@ -1434,21 +1436,10 @@ def _newton_step(T, ytil, inv_pv, m, s):
     return dm * scale, ds * scale
 
 
-@partial(jax.jit, static_argnames=("base", "ref", "n_iter"))
-def glm_spectral_ser(design, aux, offset, prior_variance, base=Bernoulli(), ref=Reference(),
-                     n_iter=100, tol=1e-8, init=None):
-    """Gaussian-VI SER (CAVI in Q2) by Newton in `(m, s)` on the spectral surrogate:
-    collapsed on a `TwoLevelDesign`, `LevelDesign` or `ChebDesign`, per entry on a
-    `DenseDesign`, under the reference `ref`.
-
-    `init = (m, v)` warm-starts the solve (default `(0, prior_variance)`, the vi_gh
-    convention). Each Newton proposal is accepted only if it raises the column's
-    surrogate ELBO, halving the step until it does, so the solve is monotone. Returns `(m,
-    v, elbo_rel, coefficient_kl, err)`: `v = s^2`; `elbo_rel` against the `b = 0` null at
-    `offset` (the `build_ser_state` contract); `err` the grid's aliasing estimate at the
-    solution (`grid_error`, (6, p)) for the engine's ladder."""
-    offset = jnp.asarray(offset)
-    pre, ytil = _prepare(ref, design, aux, offset, base)
+def _newton_solve(ref, design, aux, pre, ytil, base, prior_variance, m0, s0, n_iter, tol):
+    """The per-column Newton ascent of `glm_spectral_ser` from `(m0, s0)` at one prior
+    variance, on prepared data `pre`. Returns `(m, v, elbo_rel, kl, s)` (`s = sqrt(v)`,
+    for the aliasing estimate)."""
     inv_pv = 1.0 / prior_variance
     p = ytil.shape[0]
     # The ELBO is a difference of row sums, so it carries roundoff ~ eps * sum_i s_i. Near
@@ -1499,11 +1490,6 @@ def glm_spectral_ser(design, aux, offset, prior_variance, base=Bernoulli(), ref=
         resid = jnp.maximum(jnp.max(jnp.abs(m_new - m)), jnp.max(jnp.abs(s_new - s) / s))
         return m_new, s_new, f_new, T_new, resid, it + 1
 
-    if init is None:
-        m0, s0 = jnp.zeros(p), jnp.full(p, jnp.sqrt(prior_variance))
-    else:
-        m0 = jnp.broadcast_to(jnp.asarray(init[0], dtype=jnp.float64), (p,))
-        s0 = jnp.sqrt(jnp.broadcast_to(jnp.asarray(init[1], dtype=jnp.float64), (p,)))
     T0 = terms(m0, s0)
     m, s, _, T, _, _ = jax.lax.while_loop(
         lambda st: (st[5] < n_iter) & (st[4] > tol),
@@ -1516,8 +1502,150 @@ def glm_spectral_ser(design, aux, offset, prior_variance, base=Bernoulli(), ref=
     v = s * s
     kl = 0.5 * (jnp.log(prior_variance / v) + (v + m**2) / prior_variance - 1.0)
     elbo_rel = jnp.where(ok, m * ytil - (T[0] - T00) - kl, 0.0)
-    err = _grid_error(ref, design, aux, pre, m, s)
-    return m, v, elbo_rel, kl, err
+    return m, v, elbo_rel, kl, s
+
+
+def _start(init, prior_variance, p):
+    """The solve's starting point: `init = (m, v)` where `v > 0` and finite (a warm
+    start), else `(0, prior_variance)` (the vi_gh convention)."""
+    if init is None:
+        return jnp.zeros(p), jnp.full(p, jnp.sqrt(prior_variance))
+    m0 = jnp.broadcast_to(jnp.asarray(init[0], dtype=jnp.float64), (p,))
+    v0 = jnp.broadcast_to(jnp.asarray(init[1], dtype=jnp.float64), (p,))
+    warm = jnp.isfinite(m0) & jnp.isfinite(v0) & (v0 > 0)
+    return jnp.where(warm, m0, 0.0), jnp.sqrt(jnp.where(warm, v0, prior_variance))
+
+
+@partial(jax.jit, static_argnames=("base", "ref", "n_iter"))
+def glm_spectral_ser(design, aux, offset, prior_variance, base=Bernoulli(), ref=Reference(),
+                     n_iter=100, tol=1e-8, init=None):
+    """Gaussian-VI SER (CAVI in Q2) by Newton in `(m, s)` on the spectral surrogate:
+    collapsed on a `TwoLevelDesign`, `LevelDesign` or `ChebDesign`, per entry on a
+    `DenseDesign`, under the reference `ref`.
+
+    `init = (m, v)` warm-starts the solve (default `(0, prior_variance)`, the vi_gh
+    convention; columns with `v <= 0` start there too). Each Newton proposal is accepted
+    only if it raises the column's surrogate ELBO, halving the step until it does, so
+    the solve is monotone. Returns `(m, v, elbo_rel, coefficient_kl, err)`: `v = s^2`;
+    `elbo_rel` against the `b = 0` null at `offset` (the `build_ser_state` contract);
+    `err` the grid's aliasing estimate at the solution (`grid_error`, (6, p)) for the
+    engine's ladder."""
+    offset = jnp.asarray(offset)
+    pre, ytil = _prepare(ref, design, aux, offset, base)
+    m0, s0 = _start(init, prior_variance, ytil.shape[0])
+    m, v, elbo_rel, kl, s = _newton_solve(ref, design, aux, pre, ytil, base, prior_variance,
+                                          m0, s0, n_iter, tol)
+    return m, v, elbo_rel, kl, _grid_error(ref, design, aux, pre, m, s)
+
+
+def ser_profile_value(elbo_rel, prior_variance, scale=None):
+    """The SER's ELBO against `b = 0` at its optimal q, `F(sigma^2) = log sum_j pi_j
+    exp(elbo_rel_j(sigma^2))` (uniform pi), minus the half-normal penalty `sigma^2 /
+    scale^2` when `scale` is set (the objective whose E[b^2] fixed point is
+    `linear.estimate_prior_variance`'s MAP). `F(0) = 0`."""
+    p = elbo_rel.shape[-1]
+    F = jax.nn.logsumexp(elbo_rel, axis=-1) - jnp.log(float(p))
+    return F if scale is None else F - prior_variance / scale**2
+
+
+@partial(jax.jit, static_argnames=("base", "ref", "n_coarse", "n_refine", "n_iter"))
+def glm_spectral_ser_profiled(design, aux, offset, current, init, lo, hi, scale=None,
+                              base=Bernoulli(), ref=Reference(), n_coarse=9, n_refine=8,
+                              xtol=1e-2, n_iter=100, tol=1e-8):
+    """`glm_spectral_ser` with the prior variance chosen in the same update:
+    `sigma^2* = argmax F(sigma^2)` over `{0} U [lo, hi]` (`ser_profile_value`), each
+    trial solving every feature's q at that sigma^2. This is the ELBO profiled over q
+    at fixed sigma^2, so the update never lowers the ELBO, and sigma^2 reaches its
+    conditional optimum at once where the E[b^2] step (`linear.estimate_prior_variance`)
+    only moves part of the way, crawling like 1/k toward a small or zero optimum.
+
+    Search, in x = log sigma^2 on the data prepared ONCE:
+      1. three trials at `current / 8, current, 8 current`, solved batched (`vmap`
+         over sigma^2 leaves the sigma^2-free preparation unbatched); when they do not
+         bracket the maximum (a big move, or an effect switching on or off), a log
+         grid of `n_coarse` points on `[lo, hi]` plus `current` locates it;
+      2. up to `n_refine` Illinois steps on the envelope derivative `g(x) = sigma^2
+         dF/dsigma^2 = (S - sigma^2) / (2 sigma^2)` (minus `sigma^2 / scale^2` under the
+         half-normal), `S = sum_j alpha_j (m_j^2 + v_j)` at the solved q (no derivative
+         of q needed: q is optimal), until the bracket is `xtol` wide. `g = 0` is the
+         E[b^2] fixed point (`xtol = 1e-2`: sigma^2 to 1%, finer than the sweep-to-sweep
+         motion of everything else); root-finding alone cannot start from the boundary, where
+         `sigma^2 = 0` is always one, so the grid picks the bracket.
+    The bracket trials warm-start at `init` where its variance is positive, each
+    refinement step at the best solve so far. The best F seen
+    wins (the current value is a trial), so the result is never worse than the plain
+    solve at `current`.
+
+    The boundary `F(0) = 0` is the effect switched off: when no trial beats it, the
+    result is `sigma^2 = 0` with `m = v = elbo_rel = kl = 0`. Returns `(m, v, elbo_rel,
+    kl, err, sigma^2)`, `err` as in `glm_spectral_ser` (zero at the boundary)."""
+    offset = jnp.asarray(offset)
+    pre, ytil = _prepare(ref, design, aux, offset, base)
+    p = ytil.shape[0]
+
+    def solve(x, start=init):
+        pv = jnp.exp(x)
+        m0, s0 = _start(start, pv, p)
+        m, v, er, kl, _ = _newton_solve(ref, design, aux, pre, ytil, base, pv, m0, s0,
+                                        n_iter, tol)
+        F = ser_profile_value(er, pv, scale)
+        alpha = jax.nn.softmax(er)
+        g = 0.5 * (jnp.sum(alpha * (m * m + v)) - pv) / pv
+        if scale is not None:
+            g = g - pv / scale**2
+        return (m, v, er, kl), F, g
+
+    xlo, xhi = jnp.log(lo), jnp.log(hi)
+    xc = jnp.clip(jnp.log(jnp.maximum(current, lo)), xlo, xhi)
+
+    def scan(xs):
+        """Solve the trial points `xs` (batched); the best, and the bracket around it
+        where g changes sign (g > 0 left of the maximum, < 0 right of it; at an edge of
+        the range there may be none)."""
+        sols, F, g = jax.vmap(solve)(xs)
+        k = jnp.argmax(F)
+        best = (F[k], xs[k]) + tuple(t[k] for t in sols)
+        left = g[k] < 0.0
+        i = jnp.where(left, jnp.maximum(k - 1, 0), k)
+        j = jnp.where(left, k, jnp.minimum(k + 1, xs.shape[0] - 1))
+        return best, (xs[i], xs[j], g[i], g[j])
+
+    # the local bracket first (most updates move sigma^2 little: three trials); the
+    # full grid only when that does not bracket the maximum or loses to the boundary
+    step = jnp.log(8.0)
+    best, br = scan(jnp.clip(xc + step * jnp.array([-1.0, 0.0, 1.0]), xlo, xhi))
+    local_ok = (br[2] > 0.0) & (br[3] < 0.0) & (best[0] > 0.0)
+    best, (xa, xb, ga, gb) = jax.lax.cond(
+        local_ok, lambda: (best, br),
+        lambda: scan(jnp.sort(jnp.concatenate([jnp.linspace(xlo, xhi, n_coarse),
+                                               jnp.reshape(xc, (1,))]))))
+    bracketed = (ga > 0.0) & (gb < 0.0)
+
+    def cond(st):
+        it, xa, xb, *_ = st
+        return bracketed & (it < n_refine) & (xb - xa > xtol)
+
+    def body(st):
+        it, xa, xb, ga, gb, side, best = st
+        x = (xa * gb - xb * ga) / (gb - ga)  # regula falsi on g
+        x = jnp.clip(x, xa + 0.05 * (xb - xa), xb - 0.05 * (xb - xa))
+        sol, Fx, gx = solve(x, (best[2], best[3]))  # warm from the best solve so far
+        cand = (Fx, x) + sol
+        best = jax.tree_util.tree_map(lambda c, o: jnp.where(Fx > best[0], c, o), cand, best)
+        pos = gx > 0.0
+        # Illinois: halve the stale end's g when the same end is kept twice
+        ga_new = jnp.where(pos, gx, jnp.where(side == -1, 0.5 * ga, ga))
+        gb_new = jnp.where(pos, jnp.where(side == 1, 0.5 * gb, gb), gx)
+        return (it + 1, jnp.where(pos, x, xa), jnp.where(pos, xb, x), ga_new, gb_new,
+                jnp.where(pos, 1, -1), best)
+
+    *_, best = jax.lax.while_loop(cond, body, (0, xa, xb, ga, gb, 0, best))
+    Fb, xb_, m, v, er, kl = best
+    on = Fb > 0.0
+    err = _grid_error(ref, design, aux, pre, m, jnp.sqrt(v))
+    z = jnp.zeros(p)
+    return (jnp.where(on, m, z), jnp.where(on, v, z), jnp.where(on, er, z),
+            jnp.where(on, kl, z), jnp.where(on, err, 0.0), jnp.where(on, jnp.exp(xb_), 0.0))
 
 
 # ----------------------------------------------------------------------------------------

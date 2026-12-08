@@ -40,6 +40,8 @@ from gibss.cf_spectral import (
     _spectral_terms,
     cheb_design,
     cheb_error,
+    glm_spectral_ser_profiled,
+    ser_profile_value,
     cheb_factor,
     cheb_factor_tail,
     dense_design,
@@ -482,15 +484,18 @@ def test_sparse_continuous_kernel_equals_dense(ref, centered):
 
 def test_sparse_continuous_fit_equals_dense():
     """The front door on a continuous BCOO design (implicitly centered) reaches the dense
-    fit of the same matrix (eagerly centered): the Chebyshev collapse on both, the exact
-    sparse CF factor against the dense Chebyshev factor (within `cheb_tol`)."""
+    fit of the same matrix (eagerly centered), sweep for sweep: the Chebyshev collapse on
+    both, the exact sparse CF factor against the dense Chebyshev factor (within
+    `cheb_tol`)."""
     rng = np.random.default_rng(13)
     n, p = 400, 30
     B = (rng.uniform(size=(n, p)) < 0.15) * (1.0 + rng.exponential(size=(n, p)))
     beta = np.zeros(p)
     beta[[3, 7]] = [1.0, -1.2]
     y = (rng.uniform(size=n) < 1 / (1 + np.exp(-(B @ beta - 0.5)))).astype(float)
-    kw = {"L": 3, "max_iter": 60, "tol": 1e-7, "method": "cf_cavi_spectral"}
+    # the same 8 sweeps on both (tol 0: no early stop): parity of the iterates answers
+    # the layout question without converging either fit
+    kw = {"L": 3, "max_iter": 8, "tol": 0.0, "method": "cf_cavi_spectral"}
     dense = fit_glm_susie(jnp.asarray(B), y, **kw)
     sparse = fit_glm_susie(jsparse.BCOO.fromdense(jnp.asarray(B)), y, **kw)
 
@@ -959,3 +964,52 @@ def test_point_offset_law_is_gibss_q2():
         )
     with pytest.raises(ValueError, match="offset_law"):
         CharFnSpectral(offset_law="plugin")
+
+
+@pytest.mark.parametrize("layout", ["dense01", "bcoo_centered", "dense_levels", "dense_cheb"])
+def test_profiled_prior_variance_is_the_profile_maximum(layout):
+    """`glm_spectral_ser_profiled` returns the solve at its chosen sigma^2 (equal to
+    `glm_spectral_ser` there), and that sigma^2 maximizes the profiled SER ELBO F: no
+    nearby value, and not the boundary F(0) = 0, does better."""
+    ref = Reference()
+    P = _setup(layout, "twogroup", ref, seed=4)
+    eta = jnp.asarray(P["eta"])
+    args = (P["design"], P["aux"], eta)
+    m, v, er, kl, err, pv = glm_spectral_ser_profiled(*args, 1.0, None, 1e-8, 1e3,
+                                                      base=P["base"], ref=ref)
+    pv = float(pv)
+    assert pv > 0
+
+    def F(x):
+        return float(ser_profile_value(glm_spectral_ser(*args, x, P["base"], ref)[2], x))
+
+    want = glm_spectral_ser(*args, pv, P["base"], ref)
+    for got, w in zip((m, v, er, kl), want[:4]):
+        np.testing.assert_allclose(got, w, rtol=1e-6, atol=1e-9)
+    F0 = F(pv)
+    assert F0 > 0
+    for r in (1.05, 1.3, 3.0):  # the maximum over the search range [1e-8, 1e3]
+        if pv * r <= 1e3:
+            assert F(pv * r) <= F0 + 1e-9
+        assert F(pv / r) <= F0 + 1e-9
+
+
+def test_profiled_prior_variance_switches_off_a_null_effect():
+    """With no signal anywhere (llr = 0: every row's marginal is flat in eta), every
+    sigma^2 > 0 costs KL for nothing, so the profile picks the boundary: sigma^2 = 0 and
+    the null effect (m = v = elbo_rel = kl = 0)."""
+    ref = Reference()
+    P = _setup("dense01", "twogroup", ref, seed=4)
+    n = P["eta"].shape[0]
+    sm = P["sm"]
+    aux = sm.build_spectral_aux(
+        TwoGroupMarginal(), jnp.zeros(n), jnp.asarray(P["Xt"]),
+        [tuple(jnp.asarray(t) for t in e) for e in P["others"]], jnp.asarray(P["eta"]),
+        P["design"], (jnp.zeros(P["Xt"].shape[1]), jnp.full(P["Xt"].shape[1], 1.0)),
+        offset_var=OV)
+    m, v, er, kl, err, pv = glm_spectral_ser_profiled(
+        P["design"], aux, jnp.asarray(P["eta"]), 1.0, None, 1e-8, 1e3,
+        base=TwoGroupMarginal(), ref=ref)
+    assert float(pv) == 0.0
+    for x in (m, v, er, kl):
+        np.testing.assert_array_equal(np.asarray(x), 0.0)

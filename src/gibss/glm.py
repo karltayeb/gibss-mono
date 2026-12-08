@@ -42,6 +42,9 @@ from .sampled_offset import (
     within_offset_variance,
 )
 from .cf_spectral import (
+    DenseDesign,
+    SparseDesign,
+    glm_spectral_ser_profiled,
     CharFnSpectral,
     glm_spectral_ser,
     ones_design,
@@ -1924,7 +1927,7 @@ def _selfnorm_effect_aux(data, state, l):
 
 
 def _spectral_solve(data, state, keys, offset, design, law, prior_variance, offset_var,
-                    init=None, y=None):
+                    init=None, y=None, profile=None):
     """One `glm_spectral_ser` solve against the effects in `keys` (their Gaussian mixtures
     folded into the CF, plus the homogeneous `offset_var`), on the grid ladder: the first
     rung is sized for `law` (and the fit's reach mark), and the solve climbs a rung while
@@ -1932,8 +1935,11 @@ def _spectral_solve(data, state, keys, offset, design, law, prior_variance, offs
     same sums) exceeds the smoother's `alias_tol`, warm-started from the last solution.
     On a dense design the kernel runs on the Chebyshev-in-x collapse when
     `dense_kernel="chebyshev"`. `y` overrides the observation leaf (default
-    `_response_aux(data)`; the two-group family passes its llr). Returns `(aux, (m, v,
-    elbo_rel, kl))`."""
+    `_response_aux(data)`; the two-group family passes its llr). `profile = dict(lo, hi,
+    scale)` chooses the prior variance in the same solve (`glm_spectral_ser_profiled`,
+    `prior_variance` then the current value) on a collapsed kernel design; on the exact
+    per-entry kernels it is ignored. Returns `(aux, (m, v, elbo_rel, kl), pv)`, `pv` the
+    chosen prior variance, or None when none was chosen."""
     fs = state.family_state
     sm, base = fs.response.smoother, fs.response.base
     ref = sm.ref
@@ -1954,15 +1960,23 @@ def _spectral_solve(data, state, keys, offset, design, law, prior_variance, offs
         # solved (m, v): a larger N (or the exact kernel) re-solves on the same aux
         kd = sm.kernel_design(design, aux, base, law)
         while True:  # N only grows and the exact kernel is a fixed point: terminates
-            out = glm_spectral_ser(kd, aux, offset, prior_variance, base, ref, init=init)
+            if profile is not None and not isinstance(kd, (DenseDesign, SparseDesign)):
+                out = glm_spectral_ser_profiled(
+                    kd, aux, offset, prior_variance, init, profile["lo"], profile["hi"],
+                    profile.get("scale"), base, ref)
+            else:
+                # a profiled effect can sit at sigma^2 = 0 (switched off); the exact
+                # kernels solve it at the E[b^2] step's floor instead
+                out = glm_spectral_ser(kd, aux, offset, max(float(prior_variance), 1e-8),
+                                       base, ref, init=init) + (None,)
             nxt = sm.kernel_design(design, aux, base, (out[0], out[1]), floor=kd)
             if nxt is kd:
                 break
             kd = nxt
-        m, v, elbo_rel, kl, err = out
+        m, v, elbo_rel, kl, err, pv = out
         sm.mark_reach(offset, design, m, v, aux.V, base, y)
         if sm.grid_ok(err, v, aux, base):
-            return aux, (m, v, elbo_rel, kl)
+            return aux, (m, v, elbo_rel, kl), (None if pv is None else float(pv))
         law, init = (m, v), (m, v)
         ntau = 2 * (aux.tau.shape[0] - 1) + 1  # the next rung
     raise RuntimeError(
@@ -1971,10 +1985,13 @@ def _spectral_solve(data, state, keys, offset, design, law, prior_variance, offs
     )
 
 
-def _fit_effect_spectral(data, state, l, offset, prior_variance, y=None):
+def _fit_effect_spectral(data, state, l, offset, prior_variance, y=None, profile=None):
     """CAVI-in-Q2 effect update by the spectral kernel (`CharFnSpectral`). The offset
     mean rides in `offset`; the shared and random intercepts' variances fold into the
-    CF. `y` overrides the observation leaf (see `_spectral_solve`)."""
+    CF. `y` overrides the observation leaf (see `_spectral_solve`). With `profile`, the
+    prior variance is chosen in the same solve on a collapsed design, and the return is
+    `(effect, profiled)`: `profiled` False on the exact kernels, where the effect keeps
+    `prior_variance` for the caller's E[b^2] step."""
     fs = state.family_state
     if fs.intercept == "profiled":
         raise ValueError(
@@ -1997,12 +2014,14 @@ def _fit_effect_spectral(data, state, l, offset, prior_variance, y=None):
     # the end point, and the ntau ratchet would otherwise keep a first-sweep grid all fit
     # long.
     law = (init[0], jnp.where(warm, var0, 0.0))
-    aux, (mu, var, log_bf, kl) = _spectral_solve(
+    aux, (mu, var, log_bf, kl), pv = _spectral_solve(
         data, state, keys, offset, design, law, prior_variance,
-        _intercept_ov(state) + _ri_var(state), init=init, y=y,
+        _intercept_ov(state) + _ri_var(state), init=init, y=y, profile=profile,
     )
     null = float(spectral_null_loglik(aux, offset, fs.response.base, sm.ref))
-    return build_ser_state(mu, var, log_bf, kl, prior_variance, null_log_marginal=null)
+    effect = build_ser_state(mu, var, log_bf, kl, prior_variance if pv is None else pv,
+                             null_log_marginal=null)
+    return effect if profile is None else (effect, pv is not None)
 
 
 def _sample_key(fs):
@@ -2104,7 +2123,7 @@ def _intercept_spectral(data, state, total_mean):
     m0 = jnp.asarray(fs.intercept_value, dtype=jnp.float64).reshape(1)
     nv = jnp.asarray(_nuisance_var(fs), dtype=jnp.float64).reshape(-1)[:1]
     v0 = jnp.where(nv > 0, nv, 1.0)
-    _, (m, v, _, _) = _spectral_solve(
+    _, (m, v, _, _), _ = _spectral_solve(
         data, state, list(range(len(state.single_effects))), jnp.asarray(total_mean),
         design, (m0, v0), fs.intercept_prior_variance, _ri_var(state), init=(m0, v0),
     )
