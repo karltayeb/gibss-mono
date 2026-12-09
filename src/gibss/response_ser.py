@@ -196,9 +196,14 @@ def _joint_newton_step(m, v, G, W, S3, S4, inv_pv, max_step: float = 4.0):
     for them. The joint step removes the coupling, so every feature converges quadratically.
 
     Safeguards: the joint step is used only where the 2x2 system is a well-posed descent
-    system (`d > 0`, `det < 0`, i.e. the same sign structure as at the optimum) and keeps
-    lambda within [1/4, 4] of its current value; elsewhere the plain alternation step is
-    taken. The m-step is clipped to +-`max_step` (the undamped Newton step overshoots to
+    system (`d > 0`, `det < 0`, i.e. the same sign structure as at the optimum), keeps
+    lambda within [1/4, 4] of its current value, and climbs the ELBO: its directional
+    derivative along the ELBO gradient in (m, log v), (r1, (1 - v (1/pv + W)) / 2) by
+    Price, is >= 0. Elsewhere the plain alternation step is taken, which always climbs
+    (its m-step has r1's sign, its log v-step the gradient's). The sign test alone is not
+    enough: a root-finding step need not ascend, and on a sparse centered Poisson column
+    (x up to 6.7, v near the prior) it pointed m against the score; the line search
+    halved it 30 times, accepted nothing, and the solve sat 25 nats below the optimum. The m-step is clipped to +-`max_step` (the undamped Newton step overshoots to
     +-inf on a (near-)separated column at large prior variance). Both branches share the
     fixed point. Returns `(m_new, v_new, resid)` with `resid = max_j max(|dm|, |dlambda|/lambda)`."""
     lam = 1.0 / v
@@ -216,6 +221,8 @@ def _joint_newton_step(m, v, G, W, S3, S4, inv_pv, max_step: float = 4.0):
     lam_j = prec  # the alternation's v-update (Price at the current iterate)
     dm_j = r1 / prec  # the alternation's Newton m-step at fixed v
     ok = (d > 0.0) & (det < 0.0) & (lam + dl > 0.25 * lam) & (lam + dl < 4.0 * lam)
+    dlogv = -jnp.log(jnp.where(ok, lam + dl, lam) / lam)
+    ok = ok & (r1 * dm + 0.5 * (1.0 - v * prec) * dlogv >= 0.0)
     dm = jnp.where(ok, dm, dm_j)
     lam_new = jnp.where(ok, lam + dl, lam_j)
     dm = jnp.clip(dm, -max_step, max_step)
@@ -235,12 +242,22 @@ def _monotone_newton(evaluate, m0, v0, inv_pv, n_iter, tol, noise):
     the line search the Newton map 2-cycles on a (near-)separated column at large prior
     variance: the curvature collapses as |m| grows, v jumps toward the prior variance, the
     curvature recovers, and the iterates never settle (the cycle loses O(1) nats per
-    step, far above the floor). Returns `(m, v)`."""
+    step, far above the floor). Returns `(m, v)`.
+
+    Stops when every column's step is below `tol` in m and log v -- or when the steps have
+    reached the evaluation noise of the cumulant: below `_FLOOR_STEP` and no longer
+    shrinking (not halved against the smallest step yet, `_FLOOR_PATIENCE` iterations
+    running). A converging Newton shrinks its step every iteration (quadratically), so it
+    never trips this; at the noise floor (a Chebyshev/CF table over a wide offset puts it
+    near 1e-7 in m) the steps only bounce, and the line search, which accepts moves within
+    the roundoff floor, lets the iterates random-walk further the longer it runs (1e-5 in
+    m after 100 iterations on a random intercept's per-row spread, at 40x the time of
+    stopping at the floor)."""
     m0 = jnp.asarray(m0)
     v0 = jnp.asarray(v0)
 
     def body(state):
-        m, v, f, G, W, S3, S4, _, it = state
+        m, v, f, G, W, S3, S4, _, it, best, stall = state
         m_n, v_n, _ = _joint_newton_step(m, v, G, W, S3, S4, inv_pv)
         dm, dlv = m_n - m, jnp.log(v_n) - jnp.log(v)
 
@@ -262,15 +279,25 @@ def _monotone_newton(evaluate, m0, v0, inv_pv, n_iter, tol, noise):
         resid = jnp.maximum(
             jnp.max(jnp.abs(m_new - m)), jnp.max(jnp.abs(jnp.log(v_new) - jnp.log(v)))
         )
-        return m_new, v_new, f_new, G_new, W_new, S3_new, S4_new, resid, it + 1
+        stall = jnp.where(resid < 0.5 * best, 0, stall + 1)
+        best = jnp.minimum(best, resid)
+        floor = (resid < _FLOOR_STEP) & (stall >= _FLOOR_PATIENCE)
+        return (m_new, v_new, f_new, G_new, W_new, S3_new, S4_new,
+                jnp.where(floor, 0.0, resid), it + 1, best, stall)
 
     f0, G0, W0, S30, S40 = evaluate(m0, v0)
     m, v, *_ = jax.lax.while_loop(
         lambda st: (st[8] < n_iter) & (st[7] > tol),
         body,
-        (m0, v0, f0, G0, W0, S30, S40, jnp.inf, 0),
+        (m0, v0, f0, G0, W0, S30, S40, jnp.inf, 0, jnp.inf, 0),
     )
     return m, v
+
+
+# `_monotone_newton`'s noise-floor stop: steps below `_FLOOR_STEP` that have not halved
+# for `_FLOOR_PATIENCE` iterations are bouncing in the cumulant's evaluation noise
+_FLOOR_STEP = 1e-5
+_FLOOR_PATIENCE = 3
 
 
 def _background(response, offset, aux, c, mode: str = "exact", degree: int = 40):

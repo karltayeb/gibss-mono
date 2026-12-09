@@ -1988,6 +1988,13 @@ def spectral_null_loglik(aux, offset, base=Bernoulli(), ref=Reference()):
 CHEB_LADDER = (8, 12, 16, 24, 32, 48, 64, 96, 128, 192, 256)
 
 
+
+def cheb_ladder(n, min_gain):
+    """The ladder rungs worth trying on an n-row design: N <= n / min_gain (every rung
+    when `min_gain` is 0). See `CharFnSpectral.cheb_min_gain`."""
+    return tuple(N for N in CHEB_LADDER if N * min_gain <= n)
+
+
 class _ReachMark:
     """Monotone high-water mark of the effect-shift part of the reach, `max |xt m|` (+ its
     spread), across a fit: once one update needed a wide grid, later updates start there
@@ -2041,6 +2048,13 @@ class CharFnSpectral(CharFnOffset):
     # dense, O(nnz ntau) sparse)
     dense_kernel: str = "chebyshev"
     cheb_tol: float = 1e-8
+    # The collapse replaces a column's n rows by N Chebyshev nodes, so it pays only while
+    # N is well below n; its error estimate alone costs O(N^2 p ntau), more than the exact
+    # O(n p ntau) kernel once N nears n. Rungs past n / cheb_min_gain are skipped (the
+    # exact kernel, which the collapse approximates, runs instead); 0 tries every rung.
+    # (A two-group fit at n = 400 climbed to N = 256 on every update for its causal
+    # column: 13 of its 14 s in error estimates.)
+    cheb_min_gain: float = 4.0
     _mark: _ReachMark = field(
         default_factory=_ReachMark, compare=False, repr=False, hash=False
     )
@@ -2053,6 +2067,9 @@ class CharFnSpectral(CharFnOffset):
                 f"CharFnSpectral: offset_law must be 'mixture', 'gaussian' or 'point'; got "
                 f"{self.offset_law!r}."
             )
+        if not self.cheb_min_gain >= 0:
+            raise ValueError(
+                f"CharFnSpectral: cheb_min_gain must be >= 0; got {self.cheb_min_gain!r}.")
         if self.dense_kernel not in ("chebyshev", "exact"):
             raise ValueError(
                 f"CharFnSpectral: dense_kernel must be 'chebyshev' or 'exact'; got "
@@ -2216,7 +2233,7 @@ class CharFnSpectral(CharFnOffset):
         w = ns * (cv + c1 * U + c2 * U**2) / jnp.pi
 
         def build(x, alpha, mu, var, tau_):
-            for N in CHEB_LADDER:
+            for N in cheb_ladder(n, self.cheb_min_gain):
                 cd = cheb_design(design, N)
                 if float(w @ cheb_factor_tail(cd, alpha, mu, var, tau_)) <= self.cheb_tol:
                     return cheb_factor(cd, alpha, mu, var, tau_)
@@ -2249,7 +2266,7 @@ class CharFnSpectral(CharFnOffset):
         amp = jnp.abs(aux.phi) + (0.0 if zeta is None else jnp.abs(zeta))
         wabs = amp.T @ sw  # sum_i s_i (|W_ik| + |Z_ik|)
         lo = 0 if floor is None else floor.theta.shape[0]
-        for N in CHEB_LADDER:
+        for N in cheb_ladder(n, self.cheb_min_gain):
             if N < lo:
                 continue
             cd = floor if (floor is not None and N == lo) else cheb_design(design, N)

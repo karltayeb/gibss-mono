@@ -151,8 +151,10 @@ def test_null_intercept_cavi(integ, vfam):
     # the regression where the null freeze handed the CAVI smoother a (y, ov) 2-tuple.
     rng = np.random.default_rng(9)
     X, y = _logit_data(rng, n=200, p=8, signal_idx=[3], signal_val=[2.0])
+    # sigma^2 fixed: the question is the frozen b0, and the E[b^2] step's slow creep of the
+    # spare effect toward 0 needs ~70 sweeps to meet the stop
     st = fit_glm_susie(X, y, L=2, offset_integration=integ, variational_family=vfam,
-                       intercept="null", max_iter=30)
+                       intercept="null", estimate_prior_variance=False, max_iter=30)
     assert st.converged
     yb = float(np.mean(np.asarray(y)))
     assert abs(float(st.family_state.intercept_value) - np.log(yb / (1 - yb))) < 1e-6

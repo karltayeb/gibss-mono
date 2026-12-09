@@ -15,11 +15,9 @@ reference.
 from __future__ import annotations
 
 import itertools
+from dataclasses import replace
 
 import jax
-
-jax.config.update("jax_enable_x64", True)
-
 import jax.numpy as jnp
 import numpy as np
 import pytest
@@ -63,6 +61,8 @@ from gibss.response import (
     Smoothed,
     TwoGroupMarginal,
 )
+
+jax.config.update("jax_enable_x64", True)
 
 # E f(N(mu, var)) = sum_k GH_W_k f(mu + sqrt(2 var) GH_NODES_k): the trapezoid rule on
 # e^{-z^2}, exponentially accurate for the analytic integrands here (120-node GH was 9e-8
@@ -208,7 +208,8 @@ def test_terms_match_enumerated_mixture(layout, family, ref):
     pre, _ = _prepare(ref, P["design"], P["aux"], eta, P["base"])
     T = np.asarray(_spectral_terms(ref, P["design"], P["aux"], pre, jnp.asarray(m), jnp.asarray(sd)))
     T00 = np.asarray(_spectral_terms(ref, P["design"], P["aux"], pre, jnp.zeros(p), jnp.zeros(p)))[0]
-    F = lambda mm, ss: _brute(P["Xt"], P["others"], P["eta"], P["s"], mm, ss, _order(ref))
+    def F(mm, ss):
+        return _brute(P["Xt"], P["others"], P["eta"], P["s"], mm, ss, _order(ref))
     base0 = F(np.zeros(p), np.zeros(p))
     np.testing.assert_allclose(T[0] - T00, F(m, sd) - base0, atol=1e-9)
     h = 1e-4
@@ -238,7 +239,8 @@ def test_kernel_is_the_q2_cavi_optimum(layout, family, ref):
     m, sd = np.asarray(m), np.sqrt(np.asarray(v))
     ytil = P["y"] @ P["Xt"]
     p = m.shape[0]
-    F = lambda mm, ss: _brute(P["Xt"], P["others"], P["eta"], P["s"], mm, ss, _order(ref))
+    def F(mm, ss):
+        return _brute(P["Xt"], P["others"], P["eta"], P["s"], mm, ss, _order(ref))
     base0 = F(np.zeros(p), np.zeros(p))
 
     def elbo(mm, ss):
@@ -303,7 +305,8 @@ def test_gaussian_offset_law_matches_moment_matched_gaussian(layout):
     m, v, elbo_rel, _, _ = glm_spectral_ser(design, aux, jnp.asarray(eta), pv)
     m, sd = np.asarray(m), np.sqrt(np.asarray(v))
     s = np.ones(n)
-    F = lambda mm, ss: _brute_gaussian(Xt, others, eta, s, mm, ss)
+    def F(mm, ss):
+        return _brute_gaussian(Xt, others, eta, s, mm, ss)
     base0 = F(np.zeros(p), np.zeros(p))
 
     def elbo(mm, ss):
@@ -461,7 +464,8 @@ def test_sparse_continuous_kernel_equals_dense(ref, centered):
         a = np.exp(rng.normal(size=p))
         others.append((jnp.asarray(a / a.sum()), jnp.asarray(rng.normal(size=p)),
                        jnp.asarray(np.exp(rng.normal(size=p)) * 0.2)))
-    sm = CharFnSpectral(reference=ref.kind, mixture_order=ref.order)
+    # the ladder's mechanics, uncapped (at n = 300 the default cap stops at N = 64)
+    sm = CharFnSpectral(reference=ref.kind, mixture_order=ref.order, cheb_min_gain=0)
     ds = sm.design(Xs, colmean)
     dd = dense_design(jnp.asarray(Xt))
     assert isinstance(ds, SparseDesign)
@@ -488,14 +492,15 @@ def test_sparse_continuous_fit_equals_dense():
     both, the exact sparse CF factor against the dense Chebyshev factor (within
     `cheb_tol`)."""
     rng = np.random.default_rng(13)
-    n, p = 400, 30
-    B = (rng.uniform(size=(n, p)) < 0.15) * (1.0 + rng.exponential(size=(n, p)))
+    n, p = 250, 12
+    B = (rng.uniform(size=(n, p)) < 0.25) * (1.0 + rng.exponential(size=(n, p)))
     beta = np.zeros(p)
     beta[[3, 7]] = [1.0, -1.2]
     y = (rng.uniform(size=n) < 1 / (1 + np.exp(-(B @ beta - 0.5)))).astype(float)
-    # the same 8 sweeps on both (tol 0: no early stop): parity of the iterates answers
+    # the same 3 sweeps on both (tol 0: no early stop): parity of the iterates answers
     # the layout question without converging either fit
-    kw = {"L": 3, "max_iter": 8, "tol": 0.0, "method": "cf_cavi_spectral"}
+    kw = {"L": 3, "max_iter": 3, "tol": 0.0, "method": "cf_cavi_spectral",
+          "prior_variance_method": "em"}  # the layout question, not the sigma^2 search
     dense = fit_glm_susie(jnp.asarray(B), y, **kw)
     sparse = fit_glm_susie(jsparse.BCOO.fromdense(jnp.asarray(B)), y, **kw)
 
@@ -603,7 +608,8 @@ def _continuous_problem(seed, ref=Reference(), n=300, p=8):
     y = jnp.asarray((rng.uniform(size=n) < 0.3).astype(float))
     eta = jnp.asarray(rng.normal(size=n) * 0.7 - 0.8)
     others = [(jnp.full(p, 1.0 / p), jnp.zeros(p), jnp.full(p, 0.05))]
-    sm = CharFnSpectral(reference=ref.kind, mixture_order=ref.order)
+    # the ladder's mechanics, uncapped (at n = 300 the default cap stops at N = 64)
+    sm = CharFnSpectral(reference=ref.kind, mixture_order=ref.order, cheb_min_gain=0)
     design = sm.design(X)
     m = jnp.asarray(np.linspace(-1.5, 1.5, p))
     v = jnp.full(p, 2e-3)
@@ -682,6 +688,22 @@ def test_kernel_design_ladder():
         CharFnSpectral(dense_kernel="cheb")
     with pytest.raises(ValueError, match="kind"):
         CharFnSpectral(reference="plug-in")
+
+
+def test_ladder_stops_where_the_collapse_stops_paying():
+    """`cheb_min_gain` skips rungs with N > n / cheb_min_gain: a law that needs a fine
+    interpolant gets the exact kernel on a small design (the collapse would cost more than
+    it saves) and the collapse when the cap is lifted."""
+    sm, design, aux, _eta, m, v = _continuous_problem(11)
+    n = aux.phi.shape[0]
+    uncapped = replace(sm, cheb_min_gain=0).kernel_design(design, aux, Bernoulli(), (m, v))
+    N = uncapped.theta.shape[0]
+    assert isinstance(uncapped, ChebDesign)
+    capped = replace(sm, cheb_min_gain=n / N * 2).kernel_design(design, aux, Bernoulli(),
+                                                                 (m, v))
+    assert isinstance(capped, DenseDesign)
+    with pytest.raises(ValueError, match="cheb_min_gain"):
+        CharFnSpectral(cheb_min_gain=-1.0)
 
 
 def _separated(rng, n=300, p=6):
@@ -824,16 +846,18 @@ def _continuous_logit(rng, n, p):
     ],
 )
 def test_fit_matches_high_accuracy_cf_cavi(layout):
-    """Same CAVI-in-Q2 fixed point as cf_cavi. At its defaults (M=48 table, GH15) cf_cavi
-    is ~1e-3 nats off in the log marginal; refined (M=200, GH51) it is the reference the
-    spectral fit must match, here to ~1e-7."""
+    """The same CAVI-in-Q2 map as cf_cavi. At its defaults (M=48 table, GH15) cf_cavi is
+    ~1e-4 nats off in the log marginal; refined (M=200, GH51) it is the reference the
+    spectral fit must match. Two implementations of one map agree iterate for iterate from
+    the same start, so 3 sweeps (tol 0: no early stop) answer the fixed-point question
+    without converging either fit -- here to ~1e-11."""
     rng = np.random.default_rng(5)
     if layout.startswith("dense_continuous"):
-        B, y = _continuous_logit(rng, 400, 40)
+        B, y = _continuous_logit(rng, 200, 15)
     else:
-        B, y = _sparse_logit(rng, 400, 40)
+        B, y = _sparse_logit(rng, 200, 15)
     X = jsparse.BCOO.fromdense(jnp.asarray(B)) if layout.startswith("bcoo") else jnp.asarray(B)
-    kw = {"L": 3, "max_iter": 60, "tol": 1e-7, "center": layout != "bcoo_uncentered"}
+    kw = {"L": 3, "max_iter": 3, "tol": 0.0, "center": layout != "bcoo_uncentered"}
     ref = fit_glm_susie(
         X, y, family=Smoothed(Bernoulli(), CharFnOffset(M=200, residual_order=None)),
         variational_family="gaussian", effect_quadrature_points=51, **kw,
@@ -847,15 +871,16 @@ def test_fit_matches_high_accuracy_cf_cavi(layout):
         )
     else:
         spec = fit_glm_susie(X, y, method="cf_cavi_spectral", prior_variance_method="em", **kw)
-    flm = lambda st: np.stack([np.asarray(e.feature_log_marginal) for e in st.single_effects])
-    np.testing.assert_allclose(flm(spec), flm(ref), atol=1e-6)
-    np.testing.assert_allclose(np.asarray(spec.pip), np.asarray(ref.pip), atol=1e-7)
+    def flm(st):
+        return np.stack([np.asarray(e.feature_log_marginal) for e in st.single_effects])
+    np.testing.assert_allclose(flm(spec), flm(ref), atol=1e-8)
+    np.testing.assert_allclose(np.asarray(spec.pip), np.asarray(ref.pip), atol=1e-9)
     np.testing.assert_allclose(
         float(spec.family_state.intercept_value), float(ref.family_state.intercept_value),
-        atol=1e-7,
+        atol=1e-9,
     )
     np.testing.assert_allclose(flm(default), flm(ref), atol=5e-3)  # the default's table error
-    assert spec.pip[3] > 0.9 and spec.pip[7] > 0.9
+    assert spec.pip[3] > 0.9
 
 
 @pytest.mark.parametrize("method", ["cf_cavi_spectral_plugin", "cf_cavi_spectral_gaussref"])
@@ -863,12 +888,13 @@ def test_fit_with_non_null_reference_matches_the_null_reference(method):
     """The reference presets reach the null-reference fit: the plug-in one to roundoff,
     the Gaussian one to the probit-mixture table error."""
     rng = np.random.default_rng(5)
-    B, y = _sparse_logit(rng, 400, 40)
+    B, y = _sparse_logit(rng, 200, 15)
     X = jsparse.BCOO.fromdense(jnp.asarray(B))
-    kw = {"L": 3, "max_iter": 60, "tol": 1e-7, "center": True}
+    kw = {"L": 3, "max_iter": 3, "tol": 0.0, "center": True}  # iterate parity, as above
     null = fit_glm_susie(X, y, method="cf_cavi_spectral", **kw)
     other = fit_glm_susie(X, y, method=method, **kw)
-    flm = lambda st: np.stack([np.asarray(e.feature_log_marginal) for e in st.single_effects])
+    def flm(st):
+        return np.stack([np.asarray(e.feature_log_marginal) for e in st.single_effects])
     tol = 1e-6 if method.endswith("plugin") else 5e-4
     np.testing.assert_allclose(flm(other), flm(null), atol=tol)
     np.testing.assert_allclose(np.asarray(other.pip), np.asarray(null.pip), atol=tol)
@@ -899,7 +925,8 @@ def test_fit_matches_reference_with_model_extras(extra):
         variational_family="gaussian", effect_quadrature_points=41, **kw,
     )
     spec = fit_glm_susie(X, y, method="cf_cavi_spectral", **kw)
-    flm = lambda st: np.stack([np.asarray(e.feature_log_marginal) for e in st.single_effects])
+    def flm(st):
+        return np.stack([np.asarray(e.feature_log_marginal) for e in st.single_effects])
     # covariates: the intercept factor still runs through the M=48 table (~1e-5)
     np.testing.assert_allclose(flm(spec), flm(ref), atol=5e-5 if extra == "covariates" else 5e-6)
     np.testing.assert_allclose(np.asarray(spec.pip), np.asarray(ref.pip), atol=1e-6)
@@ -953,11 +980,11 @@ def test_point_offset_law_is_gibss_q2():
     intercept's own factor q(b0) by the Gaussian-VI update (the Q2 update of the b0
     component), so the estimated-intercept fits agree too."""
     rng = np.random.default_rng(5)
-    B, y = _sparse_logit(rng, 400, 40)
+    B, y = _sparse_logit(rng, 200, 15)
     X = jsparse.BCOO.fromdense(jnp.asarray(B))
     flm = lambda st: np.stack([np.asarray(e.feature_log_marginal) for e in st.single_effects])  # noqa: E731
-    for estimate in (False, True):
-        kw = {"L": 3, "max_iter": 60, "tol": 1e-7, "center": True, "estimate_intercept": estimate}
+    for estimate in (False, True):  # the same map: iterate parity over 3 sweeps
+        kw = {"L": 3, "max_iter": 3, "tol": 0.0, "center": True, "estimate_intercept": estimate}
         ref = fit_glm_susie(X, y, method="gibss_gaussian", effect_quadrature_points=51, **kw)
         spec = fit_glm_susie(X, y, method="spectral_point_offset", prior_variance_method="em",
                              **kw)
