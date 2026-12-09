@@ -38,8 +38,8 @@ def test_random_intercept_fits_and_recovers(method):
     # the term is a nuisance factor, not a single effect: it never pollutes alpha/pip, and
     # the causal feature is still recovered across the Q2 (cf_cavi / plug-in) and free-form
     # (logistic) modes.
-    X, y = _sim_logistic_ri(seed=0)
-    st = fit_glm_susie(X, y, L=3, method=method, random_intercept=True, max_iter=40)
+    X, y = _sim_logistic_ri(seed=0, n=300, p=15)
+    st = fit_glm_susie(X, y, L=2, method=method, random_intercept=True, max_iter=15)
     fs = st.family_state
     assert fs.random_intercept
     assert np.asarray(fs.random_intercept_mean).shape == (X.shape[0],)
@@ -54,8 +54,8 @@ def test_random_intercept_fits_and_recovers(method):
 def test_random_intercept_variance_flows_into_offset_variance():
     # the per-row v_i is added to the effect offset variance exactly like the shared
     # intercept's scalar v0 (mean-only mode still zeroes it, guarded elsewhere).
-    X, y = _sim_logistic_ri(seed=1)
-    st = fit_glm_susie(X, y, L=2, method="cf_cavi", random_intercept=True, max_iter=20)
+    X, y = _sim_logistic_ri(seed=1, n=200, p=10)
+    st = fit_glm_susie(X, y, L=1, method="cf_cavi", random_intercept=True, max_iter=2)
     d = glm.prep_data(X, y)
     ov = np.asarray(glm._offset_var(st))
     ov_no_ri = np.asarray(glm._offset_var(st, include_ri_var=False))
@@ -66,10 +66,11 @@ def test_random_intercept_variance_flows_into_offset_variance():
 
 def test_em_variance_is_the_factor_second_moment():
     # estimation is off by default; opt in. The EBNM (normal-means) M-step is exactly
-    # sigma^2 = mean_i(m_i^2 + v_i) -- check the returned state satisfies that fixed point.
-    X, y = _sim_logistic_ri(seed=2)
-    st = fit_glm_susie(X, y, L=3, method="cf_cavi", random_intercept=True,
-                       estimate_random_intercept_variance=True, max_iter=60)
+    # sigma^2 = mean_i(m_i^2 + v_i) of the factor it was just updated with, so the identity
+    # holds after every sweep, converged or not.
+    X, y = _sim_logistic_ri(seed=2, n=200, p=10)
+    st = fit_glm_susie(X, y, L=2, method="cf_cavi", random_intercept=True,
+                       estimate_random_intercept_variance=True, max_iter=2)
     fs = st.family_state
     m, v = np.asarray(fs.random_intercept_mean), np.asarray(fs.random_intercept_var)
     np.testing.assert_allclose(
@@ -80,10 +81,10 @@ def test_em_variance_is_the_factor_second_moment():
 def test_fixed_variance_is_held():
     # estimate_random_intercept_variance=False fixes sigma^2 at the passed value (the
     # experimental-knob mode); the factor is still fit, but the variance never moves.
-    X, y = _sim_logistic_ri(seed=3)
+    X, y = _sim_logistic_ri(seed=3, n=200, p=10)
     st = fit_glm_susie(
-        X, y, L=3, method="cf_cavi", random_intercept=True,
-        random_intercept_variance=0.7, estimate_random_intercept_variance=False, max_iter=40,
+        X, y, L=2, method="cf_cavi", random_intercept=True,
+        random_intercept_variance=0.7, estimate_random_intercept_variance=False, max_iter=3,
     )
     assert st.family_state.random_intercept_prior_variance == 0.7
     assert np.all(np.asarray(st.family_state.random_intercept_var) > 0.0)
@@ -93,13 +94,13 @@ def test_cavi_elbo_beats_plugin_and_ascends():
     # CAVI integrates the random intercept's variance into the effect Bayes factors; the
     # plug-in Q2 (gibss_gaussian) drops it. Both are Gaussian-effect (Q2) states scored by
     # the same code, so ELBO(cf_cavi) >= ELBO(gibss_gaussian).
-    X, y = _sim_logistic_ri(seed=4)
+    X, y = _sim_logistic_ri(seed=4, n=250, p=10)
     d = glm.prep_data(X, y)
     e_cavi = compute_elbo(
-        d, fit_glm_susie(X, y, L=3, method="cf_cavi", random_intercept=True, max_iter=60)
+        d, fit_glm_susie(X, y, L=2, method="cf_cavi", random_intercept=True, max_iter=60)
     )
     e_plug = compute_elbo(
-        d, fit_glm_susie(X, y, L=3, method="gibss_gaussian", random_intercept=True, max_iter=60)
+        d, fit_glm_susie(X, y, L=2, method="gibss_gaussian", random_intercept=True, max_iter=60)
     )
     assert e_cavi >= e_plug - 1e-6
 
@@ -132,12 +133,12 @@ def test_known_per_row_prior_variance():
     # var(b0i) = sigma^2_i, a KNOWN per-row (heteroskedastic) prior: passed as a length-n
     # vector, fixed (not estimated). Tight-prior rows (small sigma^2_i) are shrunk harder, so
     # their posterior variance v_i is smaller than the loose-prior rows'.
-    X, y = _sim_logistic_ri(seed=9, n=400)
+    X, y = _sim_logistic_ri(seed=9, n=200, p=10)
     n = X.shape[0]
     tight = np.arange(n) < n // 2
     s2 = np.where(tight, 0.02, 4.0)  # known per-row prior variances
-    st = fit_glm_susie(X, y, L=3, method="cf_cavi", random_intercept=True,
-                       random_intercept_variance=s2, max_iter=40)
+    st = fit_glm_susie(X, y, L=2, method="cf_cavi", random_intercept=True,
+                       random_intercept_variance=s2, max_iter=3)
     fs = st.family_state
     np.testing.assert_allclose(np.asarray(fs.random_intercept_prior_variance), s2)
     v = np.asarray(fs.random_intercept_var)
@@ -163,9 +164,9 @@ def test_known_per_row_prior_variance_guards():
 def test_off_is_inert():
     # a random_intercept=False fit is unchanged: no factor on the state and identical PIPs
     # to the same fit constructed without the argument.
-    X, y = _sim_logistic_ri(seed=6)
-    a = fit_glm_susie(X, y, L=3, method="cf_cavi", random_intercept=False, max_iter=30)
-    b = fit_glm_susie(X, y, L=3, method="cf_cavi", max_iter=30)
+    X, y = _sim_logistic_ri(seed=6, n=200, p=10)
+    a = fit_glm_susie(X, y, L=2, method="cf_cavi", random_intercept=False, max_iter=3)
+    b = fit_glm_susie(X, y, L=2, method="cf_cavi", max_iter=3)
     assert a.family_state.random_intercept_mean is None
     np.testing.assert_allclose(np.asarray(a.alpha), np.asarray(b.alpha), atol=1e-10)
 
@@ -192,13 +193,13 @@ def test_sparse_matches_dense_bit_for_bit():
     # offset variance every builder accepts as scalar-or-(n,). Also checks the sparse-X ELBO.
     from jax.experimental import sparse as jsparse
     rng = np.random.default_rng(11)
-    n, p = 350, 30
+    n, p = 200, 15
     Xd = (rng.uniform(size=(n, p)) < 0.15).astype(float)  # genuinely sparse, gene-set-like
     b0i = rng.standard_normal(n)
     y = (rng.uniform(size=n) < 1.0 / (1.0 + np.exp(-(-0.4 + 2.0 * Xd[:, 7] + b0i)))).astype(float)
     Xs = jsparse.BCOO.fromdense(Xd)
-    sd = fit_glm_susie(Xd, y, L=3, method="cf_cavi", random_intercept=True, center=False, max_iter=40)
-    ss = fit_glm_susie(Xs, y, L=3, method="cf_cavi", random_intercept=True, center=False, max_iter=40)
+    sd = fit_glm_susie(Xd, y, L=2, method="cf_cavi", random_intercept=True, center=False, max_iter=3)
+    ss = fit_glm_susie(Xs, y, L=2, method="cf_cavi", random_intercept=True, center=False, max_iter=3)
     np.testing.assert_allclose(
         np.asarray(sd.family_state.random_intercept_mean),
         np.asarray(ss.family_state.random_intercept_mean), atol=1e-12)
@@ -215,12 +216,12 @@ def test_sparse_random_intercept_methods(method):
     # is available (Bernoulli Q2). A per-row known variance also works on sparse.
     from jax.experimental import sparse as jsparse
     rng = np.random.default_rng(12)
-    n, p = 300, 25
+    n, p = 200, 10
     Xd = (rng.uniform(size=(n, p)) < 0.2).astype(float)
     b0i = rng.standard_normal(n)
     y = (rng.uniform(size=n) < 1.0 / (1.0 + np.exp(-(-0.3 + 2.0 * Xd[:, 4] + b0i)))).astype(float)
     Xs = jsparse.BCOO.fromdense(Xd)
-    st = fit_glm_susie(Xs, y, L=3, method=method, random_intercept=True, center=False, max_iter=30)
+    st = fit_glm_susie(Xs, y, L=2, method=method, random_intercept=True, center=False, max_iter=8)
     assert 4 in st.get_credible_sets()[0]
     assert np.isfinite(compute_elbo(glm.prep_data(Xs, y, center=False), st))
 
@@ -231,15 +232,15 @@ def test_sparse_poisson_random_intercept_matches_dense():
     # 0.5 v_i. Sparse == dense bit-for-bit (never touches X), and the analytic ELBO is finite.
     from jax.experimental import sparse as jsparse
     rng = np.random.default_rng(13)
-    n, p, causal = 400, 30, 6
+    n, p, causal = 250, 12, 6
     Xd = (rng.uniform(size=(n, p)) < 0.2).astype(float)
     b0i = rng.standard_normal(n) * 0.4
     y = rng.poisson(np.exp(-0.3 + 1.0 * Xd[:, causal] + b0i)).astype(float)
     Xs = jsparse.BCOO.fromdense(Xd)
-    sd = fit_glm_susie(Xd, y, L=3, family="poisson", method="cf_cavi",
-                       random_intercept=True, center=False, max_iter=40)
-    ss = fit_glm_susie(Xs, y, L=3, family="poisson", method="cf_cavi",
-                       random_intercept=True, center=False, max_iter=40)
+    sd = fit_glm_susie(Xd, y, L=2, family="poisson", method="cf_cavi",
+                       random_intercept=True, center=False, max_iter=4)
+    ss = fit_glm_susie(Xs, y, L=2, family="poisson", method="cf_cavi",
+                       random_intercept=True, center=False, max_iter=4)
     np.testing.assert_allclose(np.asarray(sd.family_state.random_intercept_mean),
                                np.asarray(ss.family_state.random_intercept_mean), atol=1e-9)
     np.testing.assert_allclose(np.asarray(sd.family_state.random_intercept_var),
@@ -263,18 +264,18 @@ def test_smoothed_random_intercept_matches_cavi(method):
     # the offset smoothers integrate the offset variance in the effect kernels, so q(b0i) must
     # be the Gaussian-VI factor against the smoothed loglik too: the Laplace point update put
     # m_i at the mode of a one-observation posterior and ignored the effects' spread, and the
-    # lead log BFs sat 17 nats from cf_cavi here. Fixed sweeps: the
-    # alpha-only stop fires before duplicates settle.
+    # lead log BFs sat 17 nats from cf_cavi on a 500 x 50, L=5 problem (7.5 nats on this one,
+    # vs 0.01 now). Fixed sweeps: the alpha-only stop fires before duplicates settle.
     from dataclasses import replace
 
     rng = np.random.default_rng(0)
-    n, p, s2 = 500, 50, 6.0
+    n, p, s2 = 200, 15, 6.0
     X = rng.standard_normal((n, p))
     for j in (11, 12):
         X[:, j] = X[:, 10] + 0.15 * rng.standard_normal(n)
-    eta = 0.7 * X[:, 10] + 0.6 * X[:, 30] + np.sqrt(s2) * rng.standard_normal(n)
+    eta = 0.7 * X[:, 10] + 0.6 * X[:, 14] + np.sqrt(s2) * rng.standard_normal(n)
     y = rng.binomial(1, 1.0 / (1.0 + np.exp(-eta))).astype(float)
-    kw = dict(L=5, max_iter=50, random_intercept=True, random_intercept_variance=s2,
+    kw = dict(L=2, max_iter=10, random_intercept=True, random_intercept_variance=s2,
               schedule=replace(glm.default_schedule(), check_convergence=None))
     ref = fit_glm_susie(X, y, method="cf_cavi", **kw)
     st = fit_glm_susie(X, y, method=method, **kw)

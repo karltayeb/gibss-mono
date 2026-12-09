@@ -1,11 +1,28 @@
 from __future__ import annotations
 
+import os
+
 import jax
-jax.config.update("jax_enable_x64", True)
 import jax.numpy as jnp
 import numpy as np
 import pytest
 from scipy.special import expit
+
+jax.config.update("jax_enable_x64", True)
+
+# Persistent XLA compilation cache: most of a test's time is compiling small kernels, and
+# the same kernels recompile in every run. The cache keeps them across runs (and across
+# treehouse worktrees, being per user): the spectral test file went from 278 s to 124 s
+# warm, with no cost on a cold run. Entries are keyed on the computation and the
+# compiler, so an edited kernel compiles fresh. GIBSS_JAX_CACHE overrides the directory;
+# set it to "" to turn the cache off.
+_cache = os.environ.get(
+    "GIBSS_JAX_CACHE", os.path.join(os.path.expanduser("~"), ".cache", "gibss", "jax")
+)
+if _cache:
+    jax.config.update("jax_compilation_cache_dir", _cache)
+    jax.config.update("jax_persistent_cache_min_compile_time_secs", 0.0)
+    jax.config.update("jax_persistent_cache_min_entry_size_bytes", -1)
 
 
 # The default maintained suite focuses on core package functionality and

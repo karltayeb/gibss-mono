@@ -26,12 +26,15 @@ def _tops(state):
 CAUSAL = 4
 
 
-def _data(family):
+def _data(family, n=500, p=12):
     rng = np.random.default_rng(0)
-    n, p = 500, 12
     if family == "poisson":
         X = rng.normal(size=(n, p)) * 0.6
         y = rng.poisson(np.exp(0.2 + 0.8 * X[:, CAUSAL])).astype(float)
+    elif family == "negative_binomial":  # gamma-Poisson counts, r = 5
+        X = rng.normal(size=(n, p)) * 0.6
+        mu = np.exp(0.5 + 0.8 * X[:, CAUSAL])
+        y = rng.poisson(mu * rng.gamma(5.0, 1 / 5.0, n)).astype(float)
     elif family == "gaussian":
         X = rng.normal(size=(n, p))
         y = 0.5 + 1.0 * X[:, CAUSAL] + rng.normal(size=n)
@@ -43,8 +46,9 @@ def _data(family):
 
 @pytest.mark.parametrize("method", sorted(PRESETS))
 def test_every_preset_recovers(method):
-    X, y = _data(PRESETS[method].get("family", "logistic"))
-    st = fit_glm_susie(X, y, L=2, method=method, max_iter=50)
+    # a strong effect (1.5 logit sd) is recovered by every preset well inside 20 sweeps
+    X, y = _data(PRESETS[method].get("family", "logistic"), n=200, p=8)
+    st = fit_glm_susie(X, y, L=2, method=method, max_iter=20)
     assert _feat_pip(st, CAUSAL) > 0.9
     assert CAUSAL in _tops(st)
 
@@ -160,14 +164,14 @@ def test_every_preset_runs_on_sparse(method):
     import jax
     from jax.experimental import sparse
     fam = PRESETS[method].get("family", "logistic")
-    X, y = _data(fam)
+    X, y = _data(fam, n=150, p=8)
     X = X * (np.random.default_rng(1).random(X.shape) < 0.4)  # genuinely sparse
     if PRESETS[method].get("offset_integration", "").startswith(("cf_spectral", "spectral_")):
         # the spectral kernel is defined on 0/1 set membership and rejects a sparse design
         # with other stored values (its collapsed two-level form); binarize the support
         X = (X != 0).astype(float)
     Xs = sparse.BCOO.fromdense(jax.numpy.asarray(X))
-    st = fit_glm_susie(Xs, y, L=2, method=method, max_iter=30)
+    st = fit_glm_susie(Xs, y, L=2, method=method, max_iter=2)  # runs centered: 2 sweeps show it
     assert st.family_state.background == "chebyshev"
 
 

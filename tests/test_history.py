@@ -137,7 +137,7 @@ def test_granularity_levels(make_logistic_data):
 def test_trace_helpers(make_logistic_data):
     X, y = make_logistic_data(seed=5, n=150, p=20, causal_idx=[7], effect_sizes=[1.6])
     hist = History()
-    fit_glm_susie(X, y, L=2, record=hist, max_iter=15)
+    fit_glm_susie(X, y, L=2, record=hist, max_iter=4)  # shapes and finiteness: any length
 
     pip_trace = hist.trace(lambda s: np.asarray(s.pip))
     assert pip_trace.shape == (len(hist), X.shape[1])

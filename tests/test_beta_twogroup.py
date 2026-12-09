@@ -42,8 +42,9 @@ def test_lehmann_beta_density_and_mstep(form, lam):
 def _q_b0_objective(m0, v0, logf1, tau=9.0):
     """The covariate-free collapsed ELBO in q(b0) = N(m0, v0) (f0 uniform):
     sum_i E log(1 - sigmoid(b0) + sigmoid(b0) f1(u_i)) - KL(q(b0) || N(0, tau)), by a
-    fine trapezoid rule over b0."""
-    t = np.linspace(-14.0, 14.0, 2001)
+    fine trapezoid rule over b0 (exponentially accurate on e^{-t^2}: step 0.04 on [-8, 8]
+    is roundoff-exact, and the 400 nodes keep the Nelder-Mead reference cheap)."""
+    t = np.linspace(-8.0, 8.0, 401)
     w = np.exp(-t**2) * (t[1] - t[0]) / np.sqrt(np.pi)
     b = m0 + np.sqrt(2 * v0) * t
     ll = np.logaddexp(-np.logaddexp(0, b)[None, :],

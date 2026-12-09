@@ -217,7 +217,8 @@ def test_logistic_closer_to_exact_cavi_than_gibss(seed):
     """Against exact free-form CAVI (cf_cavi_q1): adjusted cuts plain gIBSS's per-feature
     log-marginal error on the lead effects several-fold and does not worsen the PIPs."""
     X, y = _sim("logistic", seed)
-    kw = {"L": 4, "max_iter": 60, "schedule": _FIXED}
+    # 20 fixed sweeps settle all three fits here (the gap ratios match 60 sweeps' to 1e-3)
+    kw = {"L": 4, "max_iter": 20, "schedule": _FIXED}
     ref = fit_glm_susie(X, y, method="cf_cavi_q1", **kw)
     out = {m: fit_glm_susie(X, y, method=m, **kw) for m in ("logistic", "adjusted")}
 
