@@ -623,12 +623,31 @@ def random_intercept_skl(state: GIBSSState, old_state: GIBSSState) -> float:
     return float(jnp.mean(gaussian_skl(jnp.asarray(m), v, jnp.asarray(om), ov)))
 
 
+def covariate_blocks_skl(state: GIBSSState, old_state: GIBSSState) -> float:
+    """Mean per-row symmetric-KL of each covariate block's contribution to eta,
+    N(z_i' m_b, z_i' V_b z_i), between two sweeps (0 without blocks)."""
+    new = getattr(state.family_state, "covariate_blocks", ())
+    old = getattr(old_state.family_state, "covariate_blocks", ())
+    total = 0.0
+    for b, ob in zip(new, old):
+        if b.cov is None or ob.cov is None:
+            continue
+        total += float(jnp.mean(gaussian_skl(
+            jnp.asarray(b.eta), jnp.asarray(b.row_var),
+            jnp.asarray(ob.eta), jnp.asarray(ob.row_var),
+        )))
+    return total
+
+
 def check_skl_convergence_step(
     data: Any, prev_state: GIBSSState, state: GIBSSState
 ) -> GIBSSState:
     """check_convergence: full distributional SKL between the sweep's start and end."""
     del data
-    skl = compute_total_skl(state, prev_state) + random_intercept_skl(state, prev_state)
+    skl = (
+        compute_total_skl(state, prev_state) + random_intercept_skl(state, prev_state)
+        + covariate_blocks_skl(state, prev_state)
+    )
 
     if hasattr(state.family_state, "skl_history"):
         new_fs = replace(
@@ -648,7 +667,10 @@ def check_alpha_skl_convergence_step(
     """check_convergence: categorical SKL on alpha between the sweep's start and end (plus the
     random-intercept factor's SKL when it is enabled)."""
     del data
-    skl = compute_alpha_skl(state, prev_state) + random_intercept_skl(state, prev_state)
+    skl = (
+        compute_alpha_skl(state, prev_state) + random_intercept_skl(state, prev_state)
+        + covariate_blocks_skl(state, prev_state)
+    )
 
     if hasattr(state.family_state, "skl_history"):
         new_fs = replace(

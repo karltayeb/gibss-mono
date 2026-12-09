@@ -34,6 +34,7 @@ from .engine import (
     to_numpy_state_step,
 )
 from ._numerics import _gh_rule
+from .covariate_blocks import block_kl, block_prior_em
 from .cf_offset import CharFnOffset, CharFnSelfNorm
 from .sampled_offset import (
     SampledOffset,
@@ -48,6 +49,8 @@ from .cf_spectral import (
     CharFnSpectral,
     glm_spectral_ser,
     ones_design,
+    row_terms,
+    row_terms_error,
     spectral_null_loglik,
 )
 from .poisson_offset import (
@@ -105,6 +108,7 @@ __all__ = [
     "update_effect_index_step",
     "estimate_intercept_step",
     "estimate_random_intercept_step",
+    "estimate_covariate_blocks_step",
     "update_row_param_step",
     "update_row_param_loo_index_step",
     "default_schedule",
@@ -247,6 +251,12 @@ class GLMFamilyState:
     # default: sigma^2 is weakly identified for an observation-level random effect (a flat
     # EBNM marginal likelihood), so it is a fixed knob unless the caller opts into estimating.
     estimate_random_intercept_variance: bool = False
+    # covariate_blocks: extra covariate designs, each its OWN Gaussian factor q(alpha_b) =
+    # N(m_b, V_b) with its own prior (see `gibss.covariate_blocks`). Mean-field across
+    # blocks and against the shared intercept factor; each block's mean Z_b m_b rides in
+    # eta and its per-row variance in the offset variance, through `_ri_mean` / `_ri_var`.
+    # Refit once per sweep by `estimate_covariate_blocks_step` (before_sweep).
+    covariate_blocks: tuple = ()
     # covariates: a FIXED dense (n, k) covariate design Z on `data.covariates`, absorbed
     # into the SHARED intercept factor: ONE Gaussian factor q(b0, gamma) = N(m, V) over the
     # nuisance design W = [1 | Z] (the ones column iff the intercept is estimated), with the
@@ -341,22 +351,36 @@ class GLMFamilyState:
             )
 
 
-def _ri_mean(fs):
-    """The random intercept's per-row posterior mean m_i in eta, or scalar 0.0 when the
-    random intercept is off. Guarded via getattr so non-GLM family states (twogroup / cox /
+def _blocks_sum(fs, field_name, skip):
+    total = 0.0
+    for b in getattr(fs, "covariate_blocks", ()):
+        v = getattr(b, field_name)
+        if b.name != skip and v is not None:
+            total = total + jnp.asarray(v)
+    return total
+
+
+def _ri_mean(fs, skip=None):
+    """The per-row factors' posterior mean in eta: the random intercept's m_i plus each
+    covariate block's Z_b m_b, or scalar 0.0 when none is on. `skip` drops the block being
+    updated (mean-field). Guarded via getattr so non-GLM family states (twogroup / cox /
     linear, which call `_effect_offset`) fall through to 0.0."""
     m = getattr(fs, "random_intercept_mean", None)
-    return 0.0 if m is None else jnp.asarray(m)
+    m = 0.0 if m is None else jnp.asarray(m)
+    return m + _blocks_sum(fs, "eta", skip)
 
 
-def _ri_var(state, include=True):
-    """The random intercept's per-row posterior variance v_i folded into the effect offset
-    variance. 0.0 when the random intercept is off, in mean-only (MeanMessage) mode, or when
-    excluded (mean-field: updating the random intercept's own factor)."""
+def _ri_var(state, include=True, skip=None):
+    """The per-row factors' variance folded into the effect offset variance: the random
+    intercept's v_i plus each covariate block's z_i' V_b z_i. 0.0 when none is on, in
+    mean-only (MeanMessage) mode, or when excluded (mean-field: updating the random
+    intercept's own factor); `skip` drops the block being updated."""
     if not include or isinstance(state.total_message, MeanMessage):
         return 0.0
-    v = getattr(state.family_state, "random_intercept_var", None)
-    return 0.0 if v is None else jnp.asarray(v)
+    fs = state.family_state
+    v = getattr(fs, "random_intercept_var", None)
+    v = 0.0 if v is None else jnp.asarray(v)
+    return v + _blocks_sum(fs, "row_var", skip)
 
 
 def _has_covariates(fs):
@@ -1102,6 +1126,32 @@ def _init_random_intercept(fs, n):
     return replace(fs, random_intercept_mean=jnp.zeros(n), random_intercept_var=jnp.zeros(n))
 
 
+def _init_covariate_blocks(fs, n):
+    """Seed each covariate block's factor at its prior mean (no spread yet; the first
+    `estimate_covariate_blocks_step` fills it in) and check the designs."""
+    blocks = tuple(getattr(fs, "covariate_blocks", ()))
+    if not blocks:
+        return fs
+    if getattr(fs, "random_intercept", False):
+        raise NotImplementedError(
+            "covariate_blocks with random_intercept is not supported yet (the random "
+            "intercept's update does not see the blocks)."
+        )
+    names = [b.name for b in blocks]
+    if len(set(names)) != len(names):
+        raise ValueError(f"covariate block names must be unique; got {names}.")
+    seeded = []
+    for b in blocks:
+        Z = jnp.asarray(b.Z, dtype=jnp.float64)
+        if Z.ndim != 2 or Z.shape[0] != n:
+            raise ValueError(f"covariate block {b.name!r}: Z must be (n={n}, k); got {Z.shape}.")
+        if b.mean is None:
+            b = replace(b, Z=Z, mean=jnp.zeros(Z.shape[1]), eta=jnp.zeros(n),
+                        row_var=jnp.zeros(n))
+        seeded.append(b)
+    return replace(fs, covariate_blocks=tuple(seeded))
+
+
 def initialize_state(data, L=1, response: ResponseModel = Bernoulli(), family_state_kwargs=None,
                      prior_variance=1.0):
     from .linear import _empty_effect
@@ -1109,7 +1159,9 @@ def initialize_state(data, L=1, response: ResponseModel = Bernoulli(), family_st
     n = data.X.shape[0]
     kw = {"response": response, **({} if family_state_kwargs is None else dict(family_state_kwargs))}
     _check_trials(data, response)
-    fs = _init_nuisance(data, _init_random_intercept(GLMFamilyState(**kw), n))
+    fs = _init_nuisance(
+        data, _init_covariate_blocks(_init_random_intercept(GLMFamilyState(**kw), n), n)
+    )
     fs = _nb_link_shift(data, fs)
     _check_covariates(data, fs)
     state = GIBSSState(
@@ -1134,7 +1186,9 @@ def initialize_state_mean_message(data, L=1, response: ResponseModel = Bernoulli
     n = data.X.shape[0]
     kw = {"response": response, **({} if family_state_kwargs is None else dict(family_state_kwargs))}
     _check_trials(data, response)
-    fs = _init_nuisance(data, _init_random_intercept(GLMFamilyState(**kw), n))
+    fs = _init_nuisance(
+        data, _init_covariate_blocks(_init_random_intercept(GLMFamilyState(**kw), n), n)
+    )
     fs = _nb_link_shift(data, fs)
     _check_covariates(data, fs)
     state = GIBSSState(
@@ -1204,6 +1258,74 @@ def _intercept_gaussian_solve(W, total_mean, aux_o, nodes, wts, inv_tau, m_init,
     return m, V
 
 
+@partial(jax.jit, static_argnames=("ref", "base", "n_iter", "tol"))
+def _spectral_factor_newton(W, total_mean, aux, inv_tau, m_init, ref, base, n_iter, tol):
+    """Gaussian-VI Newton for a factor q = N(m, V) over the dense design W, row i seeing
+    w_i' alpha ~ N(w_i' m, w_i' V w_i) next to the offset whose CF is `aux.phi`; the
+    per-row expectations come from `cf_spectral.row_terms`. V = (W' diag(E w) W +
+    diag(1/tau))^-1."""
+    def smoothed(m, V):
+        rv = jnp.sum((W @ V) * W, axis=1)
+        _, g, w = row_terms(ref, aux, total_mean + W @ m, rv, base)
+        return g, w
+
+    def body(s):
+        m, V, _, it = s
+        g, w = smoothed(m, V)
+        H = _nuisance_hessian(W, w, inv_tau)
+        step = _clip_step(W, jnp.linalg.solve(H, W.T @ g - inv_tau * m))
+        return m + step, jnp.linalg.inv(H), jnp.max(jnp.abs(step)), it + 1
+
+    d = W.shape[1]
+    _, w0 = smoothed(m_init, jnp.zeros((d, d)))
+    V0 = jnp.linalg.inv(_nuisance_hessian(W, w0, inv_tau))
+    m, V, _, _ = jax.lax.while_loop(
+        lambda s: (s[3] < n_iter) & (s[2] > tol), body, (m_init, V0, jnp.inf, 0)
+    )
+    return m, V
+
+
+def _spectral_factor(data, state, W, inv_tau, m_init, total_mean, offset_var):
+    """A Gaussian factor q = N(m, V) over the dense design W (the shared intercept, the
+    intercept + covariates, a covariate block) under the spectral kernel: the offset is
+    every single effect (their CF under the smoother's `offset_law`: the mixture product,
+    its moment-matched Gaussian, or 1 at the point law) plus the homogeneous Gaussian
+    `offset_var` (the other factors' spread; dropped under the point law). One CF
+    implementation for every law and every factor, on the effects' grid ladder: climbs a
+    rung while `row_terms_error` at the solution exceeds the smoother's `alias_tol`.
+    Returns (m, V)."""
+    fs = state.family_state
+    sm, base = fs.response.smoother, fs.response.base
+    effects = list(state.single_effects)
+    others = [(e.alpha, e.mu, e.var) for e in effects]
+    n = jnp.shape(jnp.asarray(data.y))[0]
+    W = jnp.asarray(W, dtype=jnp.float64)
+    total_mean = jnp.broadcast_to(jnp.asarray(total_mean, dtype=jnp.float64), (n,))
+    inv_tau = jnp.broadcast_to(jnp.asarray(inv_tau, dtype=jnp.float64), (W.shape[1],))
+    m = jnp.asarray(m_init, dtype=jnp.float64)
+    rv = jnp.zeros(n)
+    ntau = None
+    for _ in range(sm.max_refits + 1):
+        aux = sm.build_spectral_aux(
+            base, _response_aux(data), data.X, others, total_mean + W @ m, ones_design(n),
+            (jnp.zeros(1), jnp.full(1, float(jnp.max(rv)))), offset_var=offset_var,
+            colmean=getattr(data, "column_center", None), keys=list(range(len(effects))),
+            ntau=ntau,
+        )
+        m, V = _spectral_factor_newton(W, total_mean, aux, inv_tau, m, sm.ref, base, 50, 1e-8)
+        rv = jnp.sum((W @ V) * W, axis=1)
+        err = row_terms_error(sm.ref, aux, total_mean + W @ m, rv, base)
+        ntau_now = aux.tau.shape[0]
+        tol = max(sm.alias_tol, 8.0 * 2.2e-16 * ntau_now)
+        if float(jnp.max(err)) <= tol:
+            return m, V
+        ntau = 2 * (ntau_now - 1) + 1
+    raise RuntimeError(
+        f"cf_spectral: the factor's frequency grid still aliases after {sm.max_refits} "
+        f"refits (ntau={ntau_now}, max error {float(jnp.max(err)):.2e})."
+    )
+
+
 def _intercept_gaussian(data, state, order=15, n_iter=50, tol=1e-8):
     """Shared-factor strategy -- CAVI in Q2 (kernel='vi_gh'): (b0, gamma) as ONE Gaussian
     factor q = N(m, V) over the nuisance design W = [1 | Z] (the intercept alone: the
@@ -1220,13 +1342,9 @@ def _intercept_gaussian(data, state, order=15, n_iter=50, tol=1e-8):
     # the factor's own mean W m is added inside the solve.
     total_mean = jnp.asarray(state.total_message.mean) + fs.glm_offset + _ri_mean(fs)
     if isinstance(getattr(response, "smoother", None), CharFnSpectral):
-        if has_icpt and W.shape[1] == 1:
-            return _intercept_spectral(data, state, total_mean)
-        if response.smoother.offset_law != "mixture":
-            raise ValueError(
-                f"the offset_law={response.smoother.offset_law!r} spectral mode does not "
-                "support fixed covariates yet; use method='cf_cavi_spectral' (exact offset law)."
-            )
+        return _spectral_factor(
+            data, state, W, inv_tau, _nuisance_init(fs, has_icpt), total_mean, _ri_var(state)
+        )
     if isinstance(response, Smoothed):
         aux = _intercept_offset_aux(data, state)  # table over ALL effects (obar=0)
     else:
@@ -1672,6 +1790,66 @@ def estimate_random_intercept_step(data, state):
     )
 
 
+def _fit_covariate_block(data, state, b):
+    """Gaussian VI for one covariate block q(alpha_b) = N(m_b, V_b) given every other
+    factor, under the fit's offset law. Exact Q2 CAVI folds the effects' Gaussian mixtures
+    (plus the shared intercept's and the other blocks' spread) into the offset table; the
+    spectral point and Gaussian laws leave the others at their means or as one N(0, ov_i);
+    plug-in Q2 (a plain base) leaves them at their means. Returns (m, V)."""
+    fs = state.family_state
+    mode = _cavi_mode(fs)
+    sm = getattr(fs.response, "smoother", None)
+    if mode not in ("q2", "q2_plugin") or isinstance(sm, SampledOffset):
+        raise NotImplementedError(
+            "covariate_blocks are implemented for Gaussian effects updated by CAVI in Q2 "
+            "(the spectral presets, cf_cavi, compress_cavi, gibss_gaussian); got this fit's "
+            f"mode {mode!r}."
+        )
+    total_mean = (
+        jnp.asarray(state.total_message.mean) + fs.glm_offset + _nuisance_mean(fs)
+        + _ri_mean(fs, skip=b.name)
+    )
+    Z = jnp.asarray(b.Z)
+    inv_tau = jnp.broadcast_to(1.0 / jnp.asarray(b.prior_variance, dtype=Z.dtype), (Z.shape[1],))
+    others_var = _intercept_ov(state) + _ri_var(state, skip=b.name)
+    if isinstance(sm, CharFnSpectral):
+        return _spectral_factor(data, state, Z, inv_tau, b.mean, total_mean, others_var)
+    if mode == "q2":
+        effects = list(state.single_effects)
+        aux = _build_offset_table(
+            data, state, effects, others_var, keys=list(range(len(effects)))
+        )
+    else:
+        aux = _response_aux(data)
+    nodes_np, logw_np = _gh_rule(fs.quadrature_order)
+    wts = jnp.exp(jnp.asarray(logw_np)) / jnp.sqrt(jnp.pi)
+    aux_o = jax.tree_util.tree_map(lambda a: a[None, ...], aux)
+    return _intercept_gaussian_solve(
+        Z, total_mean, aux_o, jnp.asarray(nodes_np), wts, inv_tau, jnp.asarray(b.mean),
+        fs.response, 50, 1e-8,
+    )
+
+
+def estimate_covariate_blocks_step(data, state):
+    """Update every covariate block in turn (each sees the others' current factors), then
+    EM-update the prior of the blocks that estimate it. Once per sweep (before_sweep)."""
+    for i, b in enumerate(getattr(state.family_state, "covariate_blocks", ())):
+        m, V = _fit_covariate_block(data, state, b)
+        tau = b.prior_variance
+        if b.estimate_prior_variance:
+            tau = block_prior_em(m, V, tau, b.max_prior_variance)
+        Z = jnp.asarray(b.Z)
+        nb = replace(
+            b, mean=m, cov=V, eta=Z @ m, row_var=jnp.sum((Z @ V) * Z, axis=1),
+            prior_variance=tau, kl=float(block_kl(m, V, tau)),
+        )
+        fs = state.family_state
+        blocks = list(fs.covariate_blocks)
+        blocks[i] = nb
+        state = replace(state, family_state=replace(fs, covariate_blocks=tuple(blocks)))
+    return state
+
+
 def _tune_row_param(data, fs, mean, ov, null_mean=None):
     """The smoother's per-row parameter at predictor mean `mean` (+ the non-effect parts of
     eta: shared nuisance, fixed offset, random-intercept mean) and offset variance `ov`;
@@ -2113,23 +2291,6 @@ def _intercept_sampled(data, state):
     return m, v.reshape(1, 1), key
 
 
-def _intercept_spectral(data, state, total_mean):
-    """The shared intercept q(b0) = N(m0, v0) by the spectral kernel: b0 is a column of
-    ones, so the collapse is the plain row total. Its offset is every effect (plus the
-    random intercept's variance); warm-started at the current factor."""
-    fs = state.family_state
-    n = jnp.shape(jnp.asarray(data.y))[0]
-    design = ones_design(n)
-    m0 = jnp.asarray(fs.intercept_value, dtype=jnp.float64).reshape(1)
-    nv = jnp.asarray(_nuisance_var(fs), dtype=jnp.float64).reshape(-1)[:1]
-    v0 = jnp.where(nv > 0, nv, 1.0)
-    _, (m, v, _, _), _ = _spectral_solve(
-        data, state, list(range(len(state.single_effects))), jnp.asarray(total_mean),
-        design, (m0, v0), fs.intercept_prior_variance, _ri_var(state), init=(m0, v0),
-    )
-    return m, v.reshape(1, 1)
-
-
 def update_effect_index_step(data, l, state):
     effect = state.single_effects[l]
     fs = state.family_state
@@ -2179,7 +2340,7 @@ def default_schedule() -> Schedule:
     return Schedule(
         # the random intercept is a block coordinate updated once per sweep (a no-op unless
         # enabled); the shared intercept is refit before each effect as usual.
-        before_sweep=(estimate_random_intercept_step,),
+        before_sweep=(estimate_random_intercept_step, estimate_covariate_blocks_step),
         before_effect_update=(update_row_param_step, estimate_intercept_step),
         effect_update=(
             subtract_message_index_step,

@@ -598,6 +598,8 @@ def fit_glm_susie(
     random_intercept_variance=1.0,  # sigma^2_ri (fixed value, unless estimated below)
     estimate_random_intercept_variance=False,  # EBNM M-step sigma^2=mean_i(m_i^2+v_i); off by
     # default (sigma^2 is weakly identified for an observation-level random effect -- fix it)
+    covariate_blocks=(),  # CovariateBlocks: extra designs, each its own Gaussian factor and
+    # prior (e.g. a SuSiE-inf dense effect: CovariateBlock(design_pcs(X, K), "pcs", tau^2))
     max_iter=100,
     tol=1e-4,
     max_L=None,  # L="auto": cap on the greedy search (default min(20, n_features))
@@ -817,6 +819,7 @@ def fit_glm_susie(
             "random_intercept": random_intercept,
             "random_intercept_prior_variance": random_intercept_variance,
             "estimate_random_intercept_variance": estimate_random_intercept_variance,
+            "covariate_blocks": tuple(covariate_blocks),
             "estimate_prior_variance": estimate_prior_variance,
             "prior_variance_scale": prior_variance_scale,
             "max_prior_variance": max_prior_variance,
