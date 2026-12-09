@@ -417,3 +417,44 @@ def test_profiled_prior_variance_sweep_beats_em_sweep():
     hist = np.asarray(TG.fit_ibss(data, s0, TG.default_schedule(),
                                   max_iter=4).family_state.elbo_history)
     assert np.all(np.diff(hist) > -1e-8)
+
+
+@pytest.mark.parametrize("f1", ["ash", "normal"])
+def test_mixture_update_is_the_coordinate_maximum(f1):
+    """Under the exact offset law, one `update_mixture_step` leaves f1 at the collapsed
+    ELBO's maximum with the effects and q(b0) fixed: 500 further EM steps (weights E
+    sigma(psi + llr) under the same law) find essentially nothing more, and the update
+    raises the exact `compute_elbo`. ash f1 (weights only, f0 fixed) is the concave
+    direct solve; a Normal f1 with an estimated scale is EM to convergence. A single
+    EM step used to leave the ash weights several nats short."""
+    from dataclasses import replace
+
+    import jax.numpy as jnp
+
+    rng = np.random.default_rng(1)
+    n, p = 600, 12
+    X = (rng.random((n, p)) < 0.15).astype(float)
+    z = rng.random(n) < 1 / (1 + np.exp(-(-1.5 + 2.5 * X[:, 4])))
+    se = rng.uniform(0.6, 1.4, n)
+    bhat = rng.normal(0, np.sqrt(se**2 + z * 9.0))
+    data = TG.prep_data(X, bhat=bhat, se=se)
+    f1_0 = None if f1 == "ash" else Normal(scale=1.0, estimate_scale=True)
+    st = TG.fit(X, bhat, se, f1=f1_0, L=2, max_iter=3,
+                response=Smoothed(TwoGroupMarginal(), CharFnSpectral(offset_law="mixture")))
+    fs = st.family_state
+    # move f1 off its optimum, then update it
+    start = (replace(fs.f1, weights=jnp.full(len(fs.f1.weights), 1.0 / len(fs.f1.weights)))
+             if f1 == "ash" else replace(fs.f1, scale=1.0))
+    st = replace(st, family_state=replace(fs, f1=start, llr=TG._llr(fs.f0, start, data)))
+    new = TG.update_mixture_step(data, st)
+    assert TG.compute_elbo(data, new) > TG.compute_elbo(data, st) + 1.0
+    # EM from the update, with the same law: nothing left to gain
+    law = TG.offset_rule(new, include_intercept_var=True, data=data)
+    nfs = new.family_state
+    eta = nfs.intercept_value + nfs.glm_offset + jnp.asarray(new.total_message.mean)
+    g1, llr = nfs.f1, nfs.llr
+    for _ in range(500):
+        g1 = g1.update_nm(data.bhat, data.se, TG.expect_sigmoid(law, eta + llr))
+        llr = TG._llr(nfs.f0, g1, data)
+    more = replace(new, family_state=replace(nfs, f1=g1, llr=llr))
+    assert TG.compute_elbo(data, more) - TG.compute_elbo(data, new) < 1e-5

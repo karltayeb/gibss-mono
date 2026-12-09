@@ -43,11 +43,13 @@ Every approximation, named (details in `notes/twogroup rework.md`):
      `Smoothed(TwoGroupMarginal(), GH(k))` is GO by quadrature (the only valid
      quadrature smoother here: Taylor needs an exact cumulant curvature, JJ needs
      Bernoulli).
-  4. f0/f1: generalized EM -- ONE M-step per sweep with Ez = E[sigmoid(eta + o +
-     llr)], averaged over the same offset law the effects use (`offset_rule`: the
-     plug-in under the point law, GH over the message variance under GO, the CF
-     identity E sigma(z + o) = sigma(z) + (1/pi) INT Im[e^{itz}(phi - 1)]/t ghat dt
-     under the mixture law), with q(b0)'s spread included.
+  4. f0/f1: the coordinate maximum of the collapsed ELBO once per sweep, by EM run to
+     convergence with the effects and q(b0) fixed (`update_mixture_step`). Each EM
+     step's weights are Ez = E[sigmoid(eta + o + llr)], averaged over the same offset
+     law the effects use (`offset_rule`: the plug-in under the point law, GH over the
+     message variance under GO, the CF identity E sigma(z + o) = sigma(z) + (1/pi)
+     INT Im[e^{itz}(phi - 1)]/t ghat dt under the mixture law), with q(b0)'s spread
+     included. The law does not depend on f0/f1, so it is built once per sweep.
   5. Intercept: a variational factor q(b0) = N(m0, v0) under the prior N(0,
      `intercept_prior_variance` = 9), updated once per sweep AFTER the effects by
      maximizing the collapsed ELBO in (m0, log v0) (`estimate_intercept`). The
@@ -81,7 +83,7 @@ import jax.numpy as jnp
 import numpy as np
 
 from . import glm
-from .distributions import PointMass, ash_scale_mixture
+from .distributions import NormalMixture, PointMass, ash_scale_mixture
 from .engine import (
     GIBSSState,
     Message,
@@ -371,22 +373,93 @@ def offset_rule(state, include_intercept_var=True, data=None, reach_var=0.0):
                      jnp.asarray(wts_np / np.sqrt(np.pi))[:, None])
 
 
-def update_mixture_step(data, state):
-    """f0/f1 M-steps + llr refresh: one generalized-EM iteration per sweep.
+@jax.jit
+def _mixture_objective(law, eta, llr, log_f0):
+    """The collapsed ELBO's terms in (f0, f1): `sum_i log f0(y_i) + E[A(psi_i + llr_i)
+    - A(psi_i)]` over the offset `law` (the effects and q(b0) fixed)."""
+    return jnp.sum(log_f0) + jnp.sum(expect_marginal(law, eta, llr))
 
-    `update_nm` maximizes the Ez-weighted expected complete-data loglik (exact
-    M-step); the approximation is the plug-in E-step (see compute_Ez) and the
-    single step per sweep. Distributions that estimate nothing return themselves,
-    so a fixed f0 (e.g. PointMass) is simply never touched."""
+
+_expect_sigmoid = jax.jit(expect_sigmoid)
+
+
+@jax.jit
+def _weights_value_and_grad(a, law, eta, log_comp, log_f0):
+    """`_mixture_objective` (f0 fixed) as a function of f1's mixture logits `a`:
+    f1(y_i) = sum_k softmax(a)_k exp(log_comp_ik). Concave in the weights."""
+    def F(a):
+        llr = jax.nn.logsumexp(jax.nn.log_softmax(a)[None, :] + log_comp, axis=1) - log_f0
+        return jnp.sum(expect_marginal(law, eta, llr))
+    return jax.value_and_grad(F)(a)
+
+
+def _weights_only(f):
+    return (isinstance(f, NormalMixture) and f.estimate_weights and not f.estimate_locs
+            and not f.estimate_scales)
+
+
+def _maximize_f1_weights(data, f0, f1, law, eta):
+    """f1's mixture weights at the maximum of the collapsed ELBO, f0 fixed. With f1(y) =
+    sum_k w_k L_k(y), each row's term E[A(psi + log f1 - log f0)] = E log(1 + e^{psi}
+    f1/f0) is the log of an affine function of w, so the objective is concave in w: a
+    convex problem on the simplex, solved by L-BFGS on softmax logits with the exact
+    gradient (EM on the weights, the ashr experience, crawls: 5000 steps still moved it
+    by 3e-2 nats)."""
+    log_comp = f1._normal_means_component_log_likelihood(data.bhat, data.se)
+    log_f0 = jnp.asarray(f0.log_likelihood_nm(data.bhat, data.se))
+    a0 = np.log(np.maximum(np.asarray(f1.weights, dtype=float), 1e-300))
+    a0 = np.maximum(a0 - a0.max(), -50.0)
+    a = maximize_lbfgs(lambda a: _weights_value_and_grad(a, law, eta, log_comp, log_f0), a0,
+                       bounds=[(-60.0, 0.0)] * a0.shape[0], max_iter=2000)
+    return replace(f1, weights=jax.nn.softmax(jnp.asarray(a)))
+
+
+def update_mixture_step(data, state, max_steps=500, tol=1e-8):
+    """f0/f1 at the coordinate maximum of the collapsed ELBO, the effects and q(b0) held
+    fixed: EM to convergence. Each step's weights are Ez = E[sigmoid(psi + llr)] under
+    the fit's offset law (`offset_rule`, q(b0)'s spread included), and `update_nm` is
+    the exact M-step of the Ez-weighted complete-data loglik, so each step is an MM
+    step on `_mixture_objective` (the EM bound holds for every value of the offset, so
+    it holds in expectation). One step per sweep left f1 far behind the rest of the fit
+    (a 4-nat gap measured at n = 1500 under the mixture law) and could stop the fit
+    through the ELBO tolerance while f1 still moved. The offset law does not depend on
+    f0/f1, so it is built once. Stops when a step gains less than `tol` (1 + |F|) nats
+    or after `max_steps`; distributions that estimate nothing return themselves, so a
+    fixed f0 (e.g. PointMass) is never touched. The default case, a fixed f0 and an f1
+    that estimates only its mixture weights, is a concave problem in the weights and is
+    solved directly (`_maximize_f1_weights`); EM covers the rest."""
     fs = state.family_state
-    ez = compute_Ez(state, data=data)
-    f0 = fs.f0.update_nm(data.bhat, data.se, 1.0 - ez)
-    f1 = fs.f1.update_nm(data.bhat, data.se, ez)
-    if f0 is fs.f0 and f1 is fs.f1:
+    law = offset_rule(state, include_intercept_var=True, data=data)
+    eta = fs.intercept_value + fs.glm_offset + jnp.asarray(state.total_message.mean)
+    eta = jnp.broadcast_to(jnp.asarray(eta, dtype=float), (data.bhat.shape[0],))
+    f0, f1, llr = fs.f0, fs.f1, jnp.asarray(fs.llr)
+
+    def objective(f0, llr):
+        return float(_mixture_objective(law, eta, llr, f0.log_likelihood_nm(data.bhat, data.se)))
+
+    if _weights_only(f1) and f0.update_nm(data.bhat, data.se, jnp.ones_like(eta)) is f0:
+        f1 = _maximize_f1_weights(data, f0, f1, law, eta)  # the default (ash f1, fixed f0)
+        return replace(state, family_state=replace(fs, f1=f1, llr=_llr(f0, f1, data)))
+    F = objective(f0, llr)
+    moved = False
+    for _ in range(max_steps):
+        ez = _expect_sigmoid(law, eta + llr)
+        g0 = f0.update_nm(data.bhat, data.se, 1.0 - ez)
+        g1 = f1.update_nm(data.bhat, data.se, ez)
+        if g0 is f0 and g1 is f1:  # nothing to estimate
+            break
+        llr_new = _llr(g0, g1, data)
+        F_new = objective(g0, llr_new)
+        if not F_new > F:  # MM: a step that does not ascend is roundoff; stop here
+            break
+        f0, f1, llr, moved = g0, g1, llr_new, True
+        if F_new - F < tol * (1.0 + abs(F_new)):
+            F = F_new
+            break
+        F = F_new
+    if not moved:
         return state
-    return replace(
-        state, family_state=replace(fs, f0=f0, f1=f1, llr=_llr(f0, f1, data))
-    )
+    return replace(state, family_state=replace(fs, f0=f0, f1=f1, llr=llr))
 
 
 _b0_value_and_grad = jax.jit(jax.value_and_grad(
