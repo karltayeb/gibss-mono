@@ -141,6 +141,8 @@ __all__ = [
     "dense_design",
     "glm_spectral_ser",
     "glm_spectral_ser_profiled",
+    "glm_spectral_ser_grid",
+    "prior_variance_grid",
     "ser_profile_value",
     "grid_error",
     "ladder_ntau",
@@ -1648,6 +1650,90 @@ def glm_spectral_ser_profiled(design, aux, offset, current, init, lo, hi, scale=
             jnp.where(on, kl, z), jnp.where(on, err, 0.0), jnp.where(on, jnp.exp(xb_), 0.0))
 
 
+def prior_variance_grid(lo=1e-6, hi=1e2, per_doubling=4):
+    """The fixed log grid of `glm_spectral_ser_grid`: `per_doubling` points per factor 2
+    from `hi` down to at most `lo` (ascending, `hi` always on it). At 4 per doubling, the
+    spacing h = log(2) / 4 in log sigma^2 costs at most ~h^2 / 16 = 2e-3 nats per effect
+    against the continuous optimum (the profiled F has curvature <= 1/2 in log sigma^2)."""
+    k = int(np.ceil(per_doubling * np.log2(hi / lo)))
+    return jnp.asarray(hi * 2.0 ** (-np.arange(k, -1, -1) / per_doubling))
+
+
+@partial(jax.jit, static_argnames=("base", "ref", "width", "stride", "n_iter"))
+def glm_spectral_ser_grid(design, aux, offset, current, init, grid, scale=None,
+                          base=Bernoulli(), ref=Reference(), width=2, stride=8,
+                          n_iter=100, tol=1e-8):
+    """`glm_spectral_ser` with the prior variance chosen on a FIXED grid (ascending,
+    `prior_variance_grid`): `sigma^2* = argmax F` over `{0} U grid`, F as in
+    `glm_spectral_ser_profiled` (each trial re-solves every feature's q).
+
+    Search, on the data prepared ONCE, each window solved batched (`vmap`):
+      1. the window `c - width .. c + width` around the grid point `c` nearest
+         `current` (an effect that is off, `current = 0`, starts from the best point of
+         a coarse scan, every `stride`-th grid point, and stays off without a window
+         when no coarse point beats `F(0) = 0`);
+      2. while the best point sits on the window's edge (not the grid's), the window
+         re-centres there and is solved again.
+    The returned grid point is the next update's centre. `current` is on the grid after
+    the first update, so it is always a trial and the update never lowers the ELBO; the
+    fixed point is a grid point, so a converged fit stops moving exactly.
+
+    `F(0) = 0` is the effect switched off: when no trial beats it, the result is
+    `sigma^2 = 0` with `m = v = elbo_rel = kl = 0`. Returns `(m, v, elbo_rel, kl, err,
+    sigma^2)`, `err` as in `glm_spectral_ser` (zero at the boundary)."""
+    offset = jnp.asarray(offset)
+    pre, ytil = _prepare(ref, design, aux, offset, base)
+    p = ytil.shape[0]
+    K = grid.shape[0]
+    xg = jnp.log(grid)
+
+    def solve(x):
+        pv = jnp.exp(x)
+        m0, s0 = _start(init, pv, p)
+        m, v, er, kl, _ = _newton_solve(ref, design, aux, pre, ytil, base, pv, m0, s0,
+                                        n_iter, tol)
+        return (m, v, er, kl), ser_profile_value(er, pv, scale)
+
+    def scan(idx):
+        sols, F = jax.vmap(solve)(xg[idx])
+        k = jnp.argmax(F)
+        return F[k], idx[k], tuple(t[k] for t in sols)
+
+    coarse = jnp.asarray(np.unique(np.r_[np.arange(0, K, stride), K - 1]))
+    near = jnp.argmin(jnp.abs(xg - jnp.log(jnp.maximum(current, 1e-300))))
+    zero = (jnp.zeros(p), jnp.zeros(p), jnp.zeros(p), jnp.zeros(p))
+    # an off effect: the coarse scan; it stays off (no window) when nothing beats F(0) = 0
+    Fc, c0, solc = jax.lax.cond(current > 0.0, lambda: (jnp.inf, near, zero),
+                                lambda: scan(coarse))
+
+    offs = jnp.arange(-width, width + 1)
+    cap = K // (2 * width) + 2  # a slide moves `width` points: the grid's length bounds it
+
+    def window(c):
+        idx = jnp.clip(c + offs, 0, K - 1)
+        F, k, sol = scan(idx)
+        edge = ((k == idx[0]) & (k > 0)) | ((k == idx[-1]) & (k < K - 1))
+        return F, k, sol, edge
+
+    def cond(st):
+        it, _, _, _, edge = st
+        return edge & (it < cap)
+
+    def body(st):
+        it, _, k, _, _ = st
+        F, k, sol, edge = window(k)
+        return it + 1, F, k, sol, edge
+
+    F, k, sol, edge = jax.lax.cond(Fc > 0.0, lambda: window(c0),
+                                   lambda: (Fc, c0, solc, jnp.asarray(False)))
+    _, F, k, (m, v, er, kl), _ = jax.lax.while_loop(cond, body, (1, F, k, sol, edge))
+    on = F > 0.0
+    err = _grid_error(ref, design, aux, pre, m, jnp.sqrt(v))
+    z = jnp.zeros(p)
+    return (jnp.where(on, m, z), jnp.where(on, v, z), jnp.where(on, er, z),
+            jnp.where(on, kl, z), jnp.where(on, err, 0.0), jnp.where(on, grid[k], 0.0))
+
+
 # ----------------------------------------------------------------------------------------
 # K-level collapse: the per-effect CF factor
 # ----------------------------------------------------------------------------------------
@@ -1941,7 +2027,8 @@ class CharFnSpectral(CharFnOffset):
       "point"     the point mass at the offset mean, `phi_i = 1` (the plug-in, gIBSS-Q2):
                   no factors, no offset variance at all, the intercept's included, which
                   is what the plain-base Gaussian-VI kernel (`gibss_gaussian`) computes.
-    Fixed covariates are not supported under the two approximate laws."""
+    Every Gaussian factor outside the effects (the shared intercept, fixed covariates,
+    covariate blocks) is fit by `glm._spectral_factor` under the same law."""
 
     max_refits: int = 6
     offset_law: str = "mixture"  # "mixture" (exact CAVI in Q2) | "gaussian" | "point"

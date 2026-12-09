@@ -85,7 +85,7 @@ from .grouped_ph import (
     prepare_grouped_context,
     solve_baseline,
 )
-from .linear import LinearData
+from .linear import LinearData, update_prior_variance_index_step
 from .response import GH, GroupedPH, Poisson, ResponseModel, Smoothed
 from .response_ser import build_ser_state
 
@@ -375,8 +375,9 @@ def default_schedule(baseline: str = "profiled") -> Schedule:
     if baseline == "null":
         return replace(s, before_fit=(set_null_baseline_step,) + s.before_fit)
     effect_update = tuple(
-        update_effect_index_step if step is glm.update_effect_index_step else step
-        for step in s.effect_update
+        x for step in s.effect_update
+        for x in ((update_effect_index_step, update_prior_variance_index_step)
+                  if step is glm.update_effect_index_step else (step,))
     ) if baseline == "profiled" else s.effect_update
     return replace(
         s,
@@ -491,8 +492,9 @@ def grouped_schedule() -> Schedule:
     baseline, as `default_schedule(baseline="shared")` does with Breslow)."""
     s = glm.default_schedule()
     effect_update = tuple(
-        update_grouped_effect_index_step if step is glm.update_effect_index_step else step
-        for step in s.effect_update
+        x for step in s.effect_update
+        for x in ((update_grouped_effect_index_step, update_prior_variance_index_step)
+                  if step is glm.update_effect_index_step else (step,))
     )
     return replace(
         s,

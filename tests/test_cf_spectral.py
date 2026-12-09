@@ -567,7 +567,10 @@ def test_dosage_fit_bcoo_equals_dense_and_matches_cf_cavi():
             fa, fb = np.asarray(ea.feature_log_marginal), np.asarray(eb.feature_log_marginal)
             np.testing.assert_allclose(fa, fb, atol=1e-8)
         assert float(dense.single_effects[0].alpha[causal]) > 0.95
-    spec = fit_glm_susie(jsparse.BCOO.fromdense(jnp.asarray(X)), y, method="cf_cavi_spectral", **kw)
+    # cf_cavi estimates the prior variance by the E[b^2] step: the same here (the question
+    # is the kernel, and the profiled default has its own fixed point)
+    spec = fit_glm_susie(jsparse.BCOO.fromdense(jnp.asarray(X)), y, method="cf_cavi_spectral",
+                         prior_variance_method="em", **kw)
     cf = fit_glm_susie(X, y, method="cf_cavi", **kw)
     for ea, eb in zip(spec.single_effects, cf.single_effects):
         np.testing.assert_allclose(np.asarray(ea.alpha), np.asarray(eb.alpha), atol=1e-4)
@@ -836,13 +839,14 @@ def test_fit_matches_high_accuracy_cf_cavi(layout):
         variational_family="gaussian", effect_quadrature_points=51, **kw,
     )
     default = fit_glm_susie(X, y, method="cf_cavi", **kw)
+    # the references take the E[b^2] step; so does the spectral fit (same fixed point)
     if layout == "dense_continuous_exact":
         spec = fit_glm_susie(
             X, y, family=Smoothed(Bernoulli(), CharFnSpectral(dense_kernel="exact")),
-            variational_family="gaussian", **kw,
+            variational_family="gaussian", prior_variance_method="em", **kw,
         )
     else:
-        spec = fit_glm_susie(X, y, method="cf_cavi_spectral", **kw)
+        spec = fit_glm_susie(X, y, method="cf_cavi_spectral", prior_variance_method="em", **kw)
     flm = lambda st: np.stack([np.asarray(e.feature_log_marginal) for e in st.single_effects])
     np.testing.assert_allclose(flm(spec), flm(ref), atol=1e-6)
     np.testing.assert_allclose(np.asarray(spec.pip), np.asarray(ref.pip), atol=1e-7)
@@ -955,7 +959,8 @@ def test_point_offset_law_is_gibss_q2():
     for estimate in (False, True):
         kw = {"L": 3, "max_iter": 60, "tol": 1e-7, "center": True, "estimate_intercept": estimate}
         ref = fit_glm_susie(X, y, method="gibss_gaussian", effect_quadrature_points=51, **kw)
-        spec = fit_glm_susie(X, y, method="spectral_point_offset", **kw)
+        spec = fit_glm_susie(X, y, method="spectral_point_offset", prior_variance_method="em",
+                             **kw)
         np.testing.assert_allclose(flm(spec), flm(ref), atol=1e-6)
         np.testing.assert_allclose(np.asarray(spec.pip), np.asarray(ref.pip), atol=1e-7)
         np.testing.assert_allclose(

@@ -159,8 +159,11 @@ def test_poisson_limit(method):
     y = rng.poisson(np.exp(0.3 + 0.8 * X[:, CAUSAL] + offset)).astype(float)
     kw = dict(L=2, method=method, max_iter=5)
     # the spectral kernel is logistic-only: its Poisson reference is the CAVI-Q2 twin (cf_cavi,
-    # whose Poisson base is the analytic log-normal MGF)
+    # whose Poisson base is the analytic log-normal MGF), which takes the E[b^2] step for the
+    # prior variance; the spectral fit does too (the profiled default has its own fixed point)
     pois_method = "cf_cavi" if method == "cf_cavi_spectral" else method
+    if method == "cf_cavi_spectral":
+        kw["prior_variance_method"] = "em"
     pois = fit_glm_susie(X, y, family="poisson", offset=offset, L=2, method=pois_method, max_iter=5)
 
     def gap(r):

@@ -15,6 +15,8 @@ so it is estimated the usual way, before the effects.
 
 from __future__ import annotations
 
+import functools
+
 import math
 from dataclasses import dataclass, field, replace
 from functools import partial
@@ -45,7 +47,9 @@ from .sampled_offset import (
 from .cf_spectral import (
     DenseDesign,
     SparseDesign,
+    glm_spectral_ser_grid,
     glm_spectral_ser_profiled,
+    prior_variance_grid,
     CharFnSpectral,
     glm_spectral_ser,
     ones_design,
@@ -161,6 +165,16 @@ class GLMFamilyState:
     estimate_prior_variance: bool = True
     prior_variance_scale: float | None = None  # half-normal(sigma; s) MAP if set; None = MLE
     max_prior_variance: float | None = None  # hard ceiling on sigma^2 (None = no cap)
+    # How the effects' prior variances are estimated (when `estimate_prior_variance`):
+    # "profile" maximizes each SER's ELBO over sigma^2 with every feature's q re-solved at
+    # each trial value, inside the effect update (`cf_spectral.glm_spectral_ser_profiled`,
+    # spectral kernel on a collapsed design: two-level, levels or Chebyshev); "em" is one
+    # E[b^2] step after the update, which moves sigma^2 only part of the way and crawls
+    # like 1/k toward a small or zero optimum. "grid" is "profile" on a fixed log grid
+    # (`cf_spectral.glm_spectral_ser_grid`): a window of grid points around the current
+    # one, re-centred while the best sits on its edge. Every other kernel, and the spectral
+    # kernel's exact per-entry fallback, takes the E[b^2] step whatever this says.
+    prior_variance_method: str = "profile"
     quadrature_order: int = 15
     # kernel: HOW b is integrated per column (orthogonal to `intercept`; the old
     # compound names profile/vi_profile/linear_profile were kernel x intercept pairs):
@@ -284,6 +298,11 @@ class GLMFamilyState:
     offset_sample_key: object = None
 
     def __post_init__(self):
+        if self.prior_variance_method not in ("profile", "grid", "em"):
+            raise ValueError(
+                f"prior_variance_method must be 'profile', 'grid' or 'em'; got "
+                f"{self.prior_variance_method!r}."
+            )
         legacy = {"profile": "quad", "vi_profile": "vi", "linear_profile": "linear"}
         if self.kernel in legacy:
             raise ValueError(
@@ -2138,7 +2157,12 @@ def _spectral_solve(data, state, keys, offset, design, law, prior_variance, offs
         # solved (m, v): a larger N (or the exact kernel) re-solves on the same aux
         kd = sm.kernel_design(design, aux, base, law)
         while True:  # N only grows and the exact kernel is a fixed point: terminates
-            if profile is not None and not isinstance(kd, (DenseDesign, SparseDesign)):
+            if (profile is not None and "grid" in profile
+                    and not isinstance(kd, (DenseDesign, SparseDesign))):
+                out = glm_spectral_ser_grid(
+                    kd, aux, offset, prior_variance, init, profile["grid"],
+                    profile.get("scale"), base, ref)
+            elif profile is not None and not isinstance(kd, (DenseDesign, SparseDesign)):
                 out = glm_spectral_ser_profiled(
                     kd, aux, offset, prior_variance, init, profile["lo"], profile["hi"],
                     profile.get("scale"), base, ref)
@@ -2291,7 +2315,50 @@ def _intercept_sampled(data, state):
     return m, v.reshape(1, 1), key
 
 
+# The profiled sigma^2 search range (logit scale per unit of x). The upper end is a cap,
+# not a formality: a likelihood bounded in b (a separated 0/1 feature, the two-group
+# marginal) can let F(sigma^2) rise to a plateau as sigma^2 -> inf, and early in a fit the
+# search would take whatever the range allows. A huge v also widens the CF grid's reach,
+# which only ratchets up (sigma^2 = 1e3 took ntau from 129 to 16384 for the rest of a fit).
+# `max_prior_variance` replaces the cap (raise it for a column on a tiny scale).
+PROFILE_PV_LO, PROFILE_PV_HI = 1e-8, 1e2
+
+
+# the fixed grid's floor ("grid"): below it an effect is as good as off (sigma^2 = 0)
+GRID_PV_LO = 1e-6
+
+
+@functools.lru_cache(maxsize=8)
+def _pv_grid(lo, hi):
+    return prior_variance_grid(lo, hi)
+
+
+def profile_spec(fs):
+    """The `profile` argument of `_fit_effect_spectral` for this fit: the search range
+    (or the fixed grid) and the half-normal scale when the fit profiles its prior
+    variances, else None."""
+    method = fs.prior_variance_method
+    if not (fs.estimate_prior_variance and method in ("profile", "grid")):
+        return None
+    hi = PROFILE_PV_HI if fs.max_prior_variance is None else float(fs.max_prior_variance)
+    if method == "grid":
+        return dict(grid=_pv_grid(GRID_PV_LO, hi), scale=fs.prior_variance_scale)
+    return dict(lo=PROFILE_PV_LO, hi=hi, scale=fs.prior_variance_scale)
+
+
 def update_effect_index_step(data, l, state):
+    """The effect's update, then its prior variance (when `estimate_prior_variance`):
+    profiled inside the spectral solve under `prior_variance_method="profile"` (on a
+    collapsed design), else one E[b^2] step (`linear.update_prior_variance_index_step`)."""
+    state, profiled = _update_effect(data, l, state)
+    if profiled:
+        return state
+    return update_prior_variance_index_step(data, l, state)
+
+
+def _update_effect(data, l, state):
+    """The effect's update alone; returns `(state, profiled)`, `profiled` True when the
+    spectral solve chose the prior variance too."""
     effect = state.single_effects[l]
     fs = state.family_state
     # profiled: offset is the leave-one-out message (+ base glm_offset; b0 profiled
@@ -2306,12 +2373,15 @@ def update_effect_index_step(data, l, state):
     offset = _effect_offset(fs, state)
     mode = _cavi_mode(fs)
     if mode == "q2" and isinstance(fs.response.smoother, CharFnSpectral):
-        new_effect = _fit_effect_spectral(data, state, l, offset, effect.prior_variance)
-        return replace_effect_in_gibss_state(state, l, new_effect)
+        profile = profile_spec(fs)
+        out = _fit_effect_spectral(data, state, l, offset, effect.prior_variance,
+                                   profile=profile)
+        new_effect, profiled = out if profile is not None else (out, False)
+        return replace_effect_in_gibss_state(state, l, new_effect), profiled
     if mode == "q2" and isinstance(fs.response.smoother, SampledOffset):
         new_effect, key = _fit_effect_sampled(data, state, l, offset, effect.prior_variance)
         state = replace_effect_in_gibss_state(state, l, new_effect)
-        return replace(state, family_state=replace(fs, offset_sample_key=key))
+        return replace(state, family_state=replace(fs, offset_sample_key=key)), False
     if mode == "q2":
         aux = _offset_table_aux(data, state, l)
     elif mode == "q1":
@@ -2321,7 +2391,7 @@ def update_effect_index_step(data, l, state):
     new_effect = _fit_effect(
         data, fs, aux, offset, effect.prior_variance, fs.quadrature_order
     )
-    return replace_effect_in_gibss_state(state, l, new_effect)
+    return replace_effect_in_gibss_state(state, l, new_effect), False
 
 
 def check_glm_convergence_step(data, prev_state, state):
@@ -2345,8 +2415,7 @@ def default_schedule() -> Schedule:
         effect_update=(
             subtract_message_index_step,
             update_row_param_loo_index_step,
-            update_effect_index_step,
-            update_prior_variance_index_step,
+            update_effect_index_step,  # (+ its prior variance)
             add_message_index_step,
         ),
         check_convergence=check_glm_convergence_step,

@@ -119,8 +119,9 @@ def test_validation(data):
         fit_glm_susie(X, y, **PM, offset_law="mixture", **G)
     with pytest.raises(ValueError, match="fixes its own offset law"):
         fit_glm_susie(X, y, method="cf_cavi", offset_law="point", L=2)
-    with pytest.raises(ValueError, match="fixes its own offset law"):
-        fit_glm_susie(X, y, method="spectral_gaussian_offset", offset_law="point", L=2)
+    with pytest.raises(ValueError, match="is the 'gaussian' offset law"):
+        fit_glm_susie(X, y, offset_integration="spectral_gaussian", offset_law="point",
+                      variational_family="gaussian", L=2)
     with pytest.raises(ValueError, match="needs a scheme"):
         fit_glm_susie(X, y, offset_integration="none", offset_law="gaussian", **G)
 

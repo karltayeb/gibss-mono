@@ -7,13 +7,13 @@ import numpy as np
 import pytest
 from jax.experimental import sparse as jsparse
 
-jax.config.update("jax_enable_x64", True)
-
 from gibss import glm
 from gibss.covariate_blocks import CovariateBlock, block_kl, block_prior_em, design_pcs
 from gibss.elbo import compute_elbo_gaussian
 from gibss.history import History
 from gibss.methods import fit_glm_susie
+
+jax.config.update("jax_enable_x64", True)
 
 METHOD = "cf_cavi_spectral"
 
@@ -112,9 +112,12 @@ SPECTRAL = ["spectral_point_offset", "spectral_gaussian_offset", "cf_cavi_spectr
 @pytest.mark.parametrize("method", SPECTRAL)
 def test_ones_block_is_the_shared_intercept_under_each_law(method):
     # the shared intercept and a block holding the ones column (shared intercept off) are
-    # the same factor under every offset law: both must reach the same fit.
+    # the same factor under every offset law: both must reach the same fit. The prior
+    # variances are fixed: the profiled search stops at 1% in sigma^2, so two fits that
+    # take different paths agree only to ~1e-4 in alpha, which is not this question.
     X, y = _sim(seed=6)
-    kw = {"L": 3, "method": method, "max_iter": 30, "tol": 1e-8}
+    kw = {"L": 3, "method": method, "max_iter": 30, "tol": 1e-8,
+          "estimate_prior_variance": False}
     ref = fit_glm_susie(X, y, **kw)
     ones = CovariateBlock(np.ones((200, 1)), name="b0", prior_variance=1e6)
     st = fit_glm_susie(X, y, covariate_blocks=[ones], estimate_intercept=False, **kw)

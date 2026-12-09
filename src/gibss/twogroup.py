@@ -178,13 +178,6 @@ class TwoGroupFamilyState(glm.GLMFamilyState):
     # variance) (logit scale; sd 3 keeps the base rate in ~(0.002, 0.998) at 2 sd). The
     # prior is what keeps b0 finite: the likelihood is bounded in b0.
     intercept_prior_variance: float = 9.0
-    # How the effects' prior variances are estimated: "profile" maximizes each SER's ELBO
-    # over sigma^2 with q re-solved at each trial value, inside the effect update (on a
-    # collapsed spectral design: 0/1, levels, Chebyshev); "em" is one E[b^2] step per
-    # update, which crawls like 1/k toward a small or zero optimum and can stall with
-    # spare effects tied at one sigma^2. The exact per-entry kernels and the GH routes
-    # always use "em" (a trial sigma^2 there costs a pass over X per Newton step).
-    prior_variance_method: str = "profile"
     # Convergence (`check_elbo_convergence_step`): stop when a sweep moves the collapsed
     # ELBO (`compute_elbo`) by less than `elbo_tolerance` nats.
     elbo_tolerance: float = 1e-4
@@ -457,15 +450,6 @@ def update_intercept_step(data, state):
     )
 
 
-# sigma^2 search range for the profiled update (logit scale per unit of x). The cap
-# matters: the two-group likelihood is bounded in b, so for a set whose genes could all
-# be non-null F(sigma^2) rises to a constant as sigma^2 -> inf, and early in a fit (b0
-# and f1 not yet adjusted) the search would take the cap. A huge v also widens the CF
-# grid's reach, which only ratchets up (1e3 took ntau from 129 to 16384 for the rest of
-# a fit). sd 10 on the logit scale is beyond any real gene-set effect.
-_PV_LO, _PV_HI = 1e-8, 1e2
-
-
 def update_effect_index_step(data, l, state):
     """The effect's CAVI update, with its prior variance when `estimate_prior_variance`:
     under `prior_variance_method="profile"` on a collapsed spectral design, sigma^2
@@ -476,10 +460,7 @@ def update_effect_index_step(data, l, state):
     fs = state.family_state
     offset = glm._effect_offset(fs, state)  # LOO mean + intercept (+ glm_offset)
     if _spectral(fs) is not None:
-        profile = None
-        if fs.estimate_prior_variance and fs.prior_variance_method == "profile":
-            hi = _PV_HI if fs.max_prior_variance is None else min(_PV_HI, fs.max_prior_variance)
-            profile = dict(lo=_PV_LO, hi=hi, scale=fs.prior_variance_scale)
+        profile = glm.profile_spec(fs)  # range and cap: glm.PROFILE_PV_HI
         out = glm._fit_effect_spectral(
             data, state, l, offset, effect.prior_variance, y=jnp.asarray(fs.llr),
             profile=profile,

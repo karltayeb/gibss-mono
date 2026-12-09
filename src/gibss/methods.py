@@ -132,22 +132,13 @@ _SMOOTHERS = {
     # cf_spectral: the same CAVI in Q2 with the effect b folded into the CF, so the effect
     # update is one Fourier sum per column (logistic only; few-valued columns collapse
     # exactly, continuous ones, dense or BCOO, by the Chebyshev-in-x collapse).
+    # `offset_law` is the law of the other effects' offset, i.e. only the CF psi_{-l}:
+    # "mixture" (exact CAVI in Q2, the default), "gaussian" (its moment-matched N(0, V_i),
+    # gIBSS-GO) or "point" (phi = 1, the plug-in gIBSS-Q2; no CF build).
     # `spectral_reference` picks the Fourier residual's reference law (null / plugin /
     # gaussian; the gaussian one runs under the order-`mixture_order` probit mixture).
     "cf_spectral": lambda cfg: CharFnSpectral(
-        M=cfg["compress_degree"], reference=cfg["spectral_reference"],
-        mixture_order=cfg["mixture_order"],
-    ),
-    # spectral_gaussian: the same spectral Q2 update with each row's offset law replaced by
-    # its moment-matched Gaussian N(0, V_i) (no per-effect CF factors).
-    "spectral_gaussian": lambda cfg: CharFnSpectral(
-        M=cfg["compress_degree"], offset_law="gaussian",
-        reference=cfg["spectral_reference"], mixture_order=cfg["mixture_order"],
-    ),
-    # spectral_point: the same kernel with the plug-in offset law (phi = 1): gIBSS-Q2 with
-    # the collapsed Newton and no CF build.
-    "spectral_point": lambda cfg: CharFnSpectral(
-        M=cfg["compress_degree"], offset_law="point",
+        M=cfg["compress_degree"], offset_law=cfg["offset_law"] or "mixture",
         reference=cfg["spectral_reference"], mixture_order=cfg["mixture_order"],
     ),
     # sampled: stochastic CAVI in Q2 by the Salimans-Knowles regression on GH nodes, the
@@ -178,8 +169,10 @@ _DEFAULTS = {
     "spectral_reference": "null",  # cf_spectral residual reference: "null" | "plugin" | "gaussian"
     "offset_samples": 1,  # sampled: configurations of the other effects drawn per update
     # the law of the random offset a single-Gaussian scheme integrates: None = the scheme's
-    # own ("gaussian" for a smoother, the plug-in mean for "none"); "point" puts EVERY
-    # offset component at its mean (other effects, intercept/covariates, random intercept)
+    # own ("gaussian" for a smoother, the plug-in mean for "none", "mixture" for
+    # cf_spectral); "point" puts EVERY offset component at its mean (other effects,
+    # intercept/covariates, random intercept); "mixture" (cf_spectral only) is the other
+    # effects' exact Gaussian mixture
     "offset_law": None,
     "background": "exact",  # "exact" | "chebyshev" (profiled or centered kernels; the
     # front door resolves this adaptively by layout when the user leaves it unspecified)
@@ -228,12 +221,14 @@ PRESETS = {
     # its Gaussian-offset counterpart: identical kernel and grid, offset law N(0, V_i).
     "spectral_gaussian_offset": {
         "variational_family": "gaussian",
-        "offset_integration": "spectral_gaussian",
+        "offset_integration": "cf_spectral",
+        "offset_law": "gaussian",
     },
     # and the plug-in counterpart (gIBSS-Q2 in the spectral form): offset law = its mean.
     "spectral_point_offset": {
         "variational_family": "gaussian",
-        "offset_integration": "spectral_point",
+        "offset_integration": "cf_spectral",
+        "offset_law": "point",
     },
     # stochastic CAVI in Q2: the other effects' offset sampled from their posteriors
     # (`offset_samples` draws per update, default 1) around the plug-in point as control
@@ -400,7 +395,7 @@ def _resolve(cfg):
                     f"(the probit mixture tables); got family={fam!r}."
                 )
             return Smoothed(base, _SMOOTHERS["cf_gaussref"](cfg)), "vi_gh"
-        elif integ in ("cf_spectral", "spectral_gaussian", "spectral_point"):
+        elif integ == "cf_spectral":
             # CAVI in Q2 by the collapsed spectral effect update (CharFnSpectral); the
             # intercept keeps the inherited CF table, so it rides the same vi_gh seam.
             if vfam != "gaussian":
@@ -504,18 +499,49 @@ _LAW_SCHEMES = (
 )
 
 
+# the spectral kernel's offset integrations before the law became an axis of
+# offset_integration="cf_spectral": accepted as aliases for (cf_spectral, law)
+_SPECTRAL_ALIASES = {"spectral_gaussian": "gaussian", "spectral_point": "point"}
+
+
+def _normalize_spectral(cfg):
+    """Rewrite the legacy offset_integration="spectral_gaussian" / "spectral_point" as
+    offset_integration="cf_spectral" with that `offset_law` (a different law named too
+    is a contradiction)."""
+    law = _SPECTRAL_ALIASES.get(cfg["offset_integration"])
+    if law is None:
+        return cfg
+    if cfg["offset_law"] not in (None, law):
+        raise ValueError(
+            f"offset_integration={cfg['offset_integration']!r} is the {law!r} offset law; "
+            f"got offset_law={cfg['offset_law']!r}. Use offset_integration='cf_spectral' "
+            "with the offset_law you want."
+        )
+    return {**cfg, "offset_integration": "cf_spectral", "offset_law": law}
+
+
 def _check_offset_law(cfg):
     """Validate `offset_law` against the resolved scheme (see `fit_glm_susie`)."""
     law, integ = cfg["offset_law"], cfg["offset_integration"]
     if law is None:
         return
+    if integ == "cf_spectral":
+        if law not in ("point", "gaussian", "mixture"):
+            raise ValueError(
+                f"offset_law for the spectral kernel must be 'point', 'gaussian' or "
+                f"'mixture'; got {law!r}."
+            )
+        return
     if law not in ("point", "gaussian"):
-        raise ValueError(f"offset_law must be 'point' or 'gaussian'; got {law!r}.")
+        raise ValueError(
+            f"offset_law must be 'point' or 'gaussian' (the 'mixture' law, exact CAVI in "
+            f"Q2, needs offset_integration='cf_spectral'); got {law!r}."
+        )
     if integ not in _LAW_SCHEMES:
         raise ValueError(
-            f"offset_law applies to the single-Gaussian schemes {list(_LAW_SCHEMES)}; "
-            f"offset_integration={integ!r} fixes its own offset law (for the spectral "
-            "kernel pick method='spectral_point_offset' / 'spectral_gaussian_offset')."
+            f"offset_law applies to the single-Gaussian schemes {list(_LAW_SCHEMES)} and "
+            f"to the spectral kernel (offset_integration='cf_spectral'); "
+            f"offset_integration={integ!r} fixes its own offset law."
         )
     if law == "gaussian" and integ == "none":
         raise ValueError(
@@ -590,7 +616,10 @@ def fit_glm_susie(
     prior_variance=1.0,
     estimate_prior_variance=True,
     prior_variance_scale=None,  # half-normal(sigma; s) hyperprior on the prior sd (damps runaway, keeps ARD)
-    max_prior_variance=None,  # hard ceiling on the estimated prior variance (None = no cap)
+    max_prior_variance=None,  # hard ceiling on the estimated prior variance (None = no cap;
+    # the profiled search caps at glm.PROFILE_PV_HI = 100 unless this is set)
+    prior_variance_method=None,  # "profile" | "grid" | "em" (below); None = "profile" where the
+    # kernel supports it (the spectral kernel), the E[b^2] step elsewhere
     freeze_prior_variance=None,  # stop updating an effect once its prior variance < this (None
     # = never); for large L, skips re-fitting effects ARD has driven null. See below.
     estimate_intercept=True,
@@ -656,8 +685,29 @@ def fit_glm_susie(
         fit_glm_susie(X, y, variational_family="gaussian",
                       offset_integration="probit_mixture", mixture_order=8)  # gIBSS-GO
 
-    The CAVI / sampled / spectral / augmentation schemes fix their own offset law (e.g.
-    method="spectral_point_offset"), so `offset_law` is rejected there.
+    The spectral kernel (offset_integration="cf_spectral", method="cf_cavi_spectral") takes
+    a third law, and it is the default there: "mixture", the other effects' exact Gaussian
+    mixture (CAVI in Q2). The three laws differ only in the CF of the other effects'
+    offset, so one kernel serves all of them, dense or BCOO, 0/1, few-valued or
+    continuous (Chebyshev) X, with covariates and covariate blocks:
+
+        fit_glm_susie(X, y, method="cf_cavi_spectral")                      # CAVI in Q2
+        fit_glm_susie(X, y, method="cf_cavi_spectral", offset_law="gaussian")  # gIBSS-GO
+        fit_glm_susie(X, y, method="cf_cavi_spectral", offset_law="point")     # gIBSS-Q2
+
+    The other CAVI / sampled / augmentation schemes fix their own offset law, so
+    `offset_law` is rejected there.
+
+    `prior_variance_method` picks how each effect's prior variance sigma^2 is estimated
+    (with `estimate_prior_variance`). "profile" (the spectral kernel's default) maximizes
+    the SER's ELBO over sigma^2 inside the effect update, every feature's q re-solved at
+    each trial value: a 3-point bracket around the current value (batched; a log grid on
+    [1e-8, 100] when it does not bracket the maximum), then regula falsi on dF/dsigma^2 =
+    (S - sigma^2) / (2 sigma^4), S = sum_j alpha_j (m_j^2 + v_j), to 1%. sigma^2 = 0 (no
+    trial beats b = 0) switches the effect off exactly. "em" is one E[b^2] step after the
+    update (sigma^2 = S at the old q): cheaper per sweep, but it crawls toward a small or
+    zero optimum, so a fit takes many more sweeps. Kernels other than the spectral one
+    always use "em".
     Axis arguments not consulted by the resolved configuration are ignored (tuning
     knobs), but combinations implying a wrong model are rejected -- see `_resolve`.
 
@@ -724,8 +774,22 @@ def fit_glm_susie(
     if dispersion is not None and not family_named:
         cfg["family"] = "negative_binomial"  # likewise dispersion= means NegativeBinomial
 
-    response, kernel = _resolve(cfg)
+    cfg = _normalize_spectral(cfg)
     _check_offset_law(cfg)
+    response, kernel = _resolve(cfg)
+    # the spectral kernel by name or as a family object (Smoothed(..., CharFnSpectral()))
+    spectral = isinstance(getattr(response, "smoother", None), CharFnSpectral)
+    if prior_variance_method not in (None, "profile", "grid", "em"):
+        raise ValueError(
+            "prior_variance_method must be 'profile', 'grid' or 'em'; got "
+            f"{prior_variance_method!r}."
+        )
+    if prior_variance_method in ("profile", "grid") and not spectral:
+        raise ValueError(
+            f"prior_variance_method={prior_variance_method!r} needs the spectral kernel "
+            "(offset_integration='cf_spectral', e.g. method='cf_cavi_spectral'); the other "
+            "kernels estimate the prior variance by the E[b^2] step ('em')."
+        )
     base = response.base if isinstance(response, Smoothed) else response
     if isinstance(base, NegativeBinomial):
         if trials is not None:
@@ -799,7 +863,7 @@ def fit_glm_susie(
     )
     init = (
         glm.initialize_state_mean_message
-        if cfg["offset_law"] == "point"
+        if cfg["offset_law"] == "point" and not spectral  # the spectral point law is phi = 1
         else glm.initialize_state
     )
     greedy = L == "auto"
@@ -823,6 +887,7 @@ def fit_glm_susie(
             "estimate_prior_variance": estimate_prior_variance,
             "prior_variance_scale": prior_variance_scale,
             "max_prior_variance": max_prior_variance,
+            "prior_variance_method": prior_variance_method or ("profile" if spectral else "em"),
             "skl_tolerance": tol,
             "offset_sample_seed": int(seed),
         },
