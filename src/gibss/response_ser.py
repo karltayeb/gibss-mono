@@ -295,7 +295,15 @@ def _monotone_newton(evaluate, m0, v0, inv_pv, n_iter, tol, noise):
 
 
 # `_monotone_newton`'s noise-floor stop: steps below `_FLOOR_STEP` that have not halved
-# for `_FLOOR_PATIENCE` iterations are bouncing in the cumulant's evaluation noise
+# for `_FLOOR_PATIENCE` iterations are bouncing in the cumulant's evaluation noise.
+# TODO: both constants are hand-picked, and the rule infers the floor from step sizes
+# instead of measuring it. A solve on the alternation fallback that contracts linearly at
+# rate > ~0.8 halves its step more slowly than every 3 iterations, so the rule can stop it
+# while it still converges (error ~ step * rate / (1 - rate), ~4e-5 in m against tol
+# 1e-8); no test covers such a column. A principled stop: quit when the Newton step's
+# predicted gain 0.5 g' H^-1 g falls below the evaluation error of f (the roundoff
+# `noise` here; the Chebyshev `cheb_tol` / CF aliasing estimate for table cumulants,
+# passed through `evaluate`).
 _FLOOR_STEP = 1e-5
 _FLOOR_PATIENCE = 3
 
