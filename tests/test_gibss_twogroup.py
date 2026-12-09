@@ -1,8 +1,8 @@
 """The reworked two-group family: marginalized z, first-class on glm machinery.
 
 Covers the full engine loop (recovery, null calibration, dense/sparse parity),
-the documented approximation seams (plug-in vs GH-averaged Ez, the EM-interior
-intercept and its degeneracy guard, the covariate-free EB warm start), and the
+the documented approximation seams (plug-in vs GH-averaged Ez, the collapsed-ELBO
+q(b0) intercept and its degeneracy guard, the covariate-free EB warm start), and the
 constructor validation that replaces the old wrapper's implicit conventions.
 """
 
@@ -64,7 +64,7 @@ def test_recovers_enrichment(seed):
 @pytest.mark.parametrize("seed", [0, 1, 2])
 def test_intercept_stays_interior(seed):
     # Degeneracy guard: the marginal's b0-alone objective is maximized at
-    # b0 -> +inf; the after-effects EM update must stay at the interior value.
+    # b0 -> +inf; the q(b0) prior must keep the after-effects update interior.
     X, bhat, se = _sim(seed)
     st = _fit(X, bhat, se)
     b0 = float(st.family_state.intercept_value)
@@ -267,7 +267,7 @@ def test_invalid_configurations_raise():
         TG.initialize_state(data, family_state_kwargs={"intercept": "null"})
     with pytest.raises(ValueError, match="Smoothed"):
         TG.initialize_state(data, family_state_kwargs={"kernel": "vi"})
-    with pytest.raises(ValueError, match="TwoGroupMarginal"):
+    with pytest.raises(TypeError, match="TwoGroupMarginal"):
         from gibss.response import Bernoulli
         TG.initialize_state(data, response=Bernoulli())
     with pytest.raises(ValueError, match="quadratic"):
@@ -285,3 +285,65 @@ def test_prep_data_y_and_bhat_se_agree():
     b = TG.prep_data(X, bhat=bhat, se=se)
     np.testing.assert_array_equal(np.asarray(a.bhat), np.asarray(b.bhat))
     np.testing.assert_array_equal(np.asarray(a.se), np.asarray(b.se))
+
+
+def _collapsed_b0_objective(m0, v0, rest, ov, llr, penalty, tau):
+    """Independent numpy version of the collapsed ELBO's q(b0) terms: each row's
+    offset o_i + b0 ~ N(m0, ov_i + v0) integrated by a fine trapezoid rule (not GH)."""
+    t = np.linspace(-10.0, 10.0, 801)
+    w_t = np.exp(-0.5 * t**2) * (t[1] - t[0]) / np.sqrt(2 * np.pi)
+    sd = np.sqrt(np.broadcast_to(ov, rest.shape) + v0)
+    psi = (m0 + rest)[:, None] + sd[:, None] * t[None, :]
+    ll = ((np.logaddexp(0, psi + llr[:, None]) - np.logaddexp(0, psi)) @ w_t).sum()
+    b = m0 + np.sqrt(v0) * t
+    pen = penalty * (-np.logaddexp(0, b) @ w_t)
+    kl = 0.5 * (np.log(tau / v0) + (v0 + m0**2) / tau - 1.0)
+    return ll + pen - kl
+
+
+@pytest.mark.parametrize("response", [None, Smoothed(TwoGroupMarginal(), GH(7))],
+                         ids=["point", "gaussian"])
+@pytest.mark.parametrize("nullweight", [1.0, 20.0])
+def test_intercept_maximizes_collapsed_elbo(response, nullweight):
+    """q(b0) = N(m0, v0) is the maximizer of the collapsed ELBO's b0 terms, with the
+    other effects under the fit's offset law (point: none; gaussian: N(0, ov_i)),
+    checked against an independent trapezoid objective and its own optimizer."""
+    from scipy.optimize import minimize
+
+    from gibss import glm
+
+    X, bhat, se = _sim(1)
+    st = _fit(X, bhat, se, response=response, nullweight=nullweight, max_iter=3)
+    data = TG.prep_data(X, bhat=bhat, se=se)
+    fs = st.family_state
+    m0, v0, kl = TG.estimate_intercept(data, st)
+    rest = np.asarray(st.total_message.mean) + np.asarray(fs.glm_offset)
+    rest = np.broadcast_to(rest, (len(bhat),)).astype(float)
+    ov = 0.0 if response is None else np.asarray(glm._offset_var(st, False))
+    args = (rest, ov, np.asarray(fs.llr), nullweight - 1.0, fs.intercept_prior_variance)
+    ref = minimize(lambda q: -_collapsed_b0_objective(q[0], np.exp(q[1]), *args),
+                   [m0 + 0.3, np.log(v0) + 0.5], method="Nelder-Mead",
+                   options={"xatol": 1e-9, "fatol": 1e-12, "maxiter": 4000})
+    np.testing.assert_allclose(m0, ref.x[0], atol=2e-4)
+    np.testing.assert_allclose(np.log(v0), ref.x[1], atol=2e-3)
+    assert _collapsed_b0_objective(m0, v0, *args) >= -ref.fun - 1e-8
+    tau = fs.intercept_prior_variance
+    np.testing.assert_allclose(kl, 0.5 * (np.log(tau / v0) + (v0 + m0**2) / tau - 1), rtol=1e-12)
+
+
+def test_intercept_stationarity_uses_smoothed_sigmoids():
+    """Under the Gaussian law the m0-stationarity condition averages BOTH sigmoids
+    over the same law: sum E[sigma(psi + llr)] - E[sigma(psi)] = m0 / tau (nullweight
+    1). The old EM step put the plug-in sigma(E psi) in the second term."""
+    X, bhat, se = _sim(2)
+    st = _fit(X, bhat, se, response=Smoothed(TwoGroupMarginal(), GH(7)), max_iter=3)
+    data = TG.prep_data(X, bhat=bhat, se=se)
+    m0, v0, _ = TG.estimate_intercept(data, st)
+    fs = st.family_state
+    rest = np.asarray(st.total_message.mean) + np.asarray(fs.glm_offset)
+    law = TG.law_plus(TG.offset_law(st, include_intercept_var=False), v0)
+    e1 = np.asarray(TG.expect_sigmoid(law, m0 + rest + np.asarray(fs.llr)))
+    g = float(np.sum(e1 - np.asarray(TG.expect_sigmoid(law, m0 + rest))))
+    np.testing.assert_allclose(g, m0 / fs.intercept_prior_variance, atol=1e-5)
+    g_plugin = float(np.sum(e1 - 1 / (1 + np.exp(-(m0 + rest)))))
+    assert abs(g_plugin - m0 / fs.intercept_prior_variance) > 1e-3
