@@ -1,6 +1,8 @@
 """Covariate blocks: extra designs Z_b, each its own Gaussian factor q(alpha_b) = N(m_b, V_b)
 with its own prior. A SuSiE-inf style dense effect is the block Z = U_K S_K of X."""
 
+import dataclasses
+
 import jax
 import jax.numpy as jnp
 import numpy as np
@@ -168,3 +170,51 @@ def test_row_terms_match_quadrature(reference):
     tol = 1e-10 if reference == "null" else 1e-7
     for a, b in zip(out, ref):
         np.testing.assert_allclose(a, b, atol=tol)
+
+
+# Every method outside the spectral kernel: the classic gIBSS (point law, quad kernel), its
+# Gaussian-offset form on the quad kernel (GH) and on the vi kernel, plug-in Q2, localjj,
+# exact Q2 CAVI; logistic and Poisson.
+GIBSS_FAMILY = [
+    ("binomial", dict(method="logistic")),
+    ("binomial", dict(method="smoothed")),
+    ("binomial", dict(variational_family="gaussian", offset_integration="gh",
+                      offset_law="gaussian")),
+    ("binomial", dict(variational_family="gaussian", offset_law="point")),
+    ("binomial", dict(method="gibss_gaussian")),
+    ("binomial", dict(method="localjj")),
+    ("binomial", dict(method="cf_cavi")),
+    ("poisson", dict(method="poisson")),
+    ("poisson", dict(method="poisson", offset_integration="gh")),
+]
+
+
+@pytest.mark.parametrize("family,kw", GIBSS_FAMILY,
+                         ids=[f"{f}-{'-'.join(map(str, k.values()))}" for f, k in GIBSS_FAMILY])
+def test_block_is_the_covariate_factor_in_every_method(family, kw):
+    """A block is one more Gaussian term Z_b alpha_b in eta, seen by every other update as
+    its mean (point law) or its mean and row variance (Gaussian offset), and fit by the
+    strategy the method uses for its shared intercept/covariate factor. So a block holding
+    [1 | Z] (shared intercept off) is that factor: the same fit as covariates=Z, in every
+    method -- and the same on a dense or BCOO design."""
+    rng = np.random.default_rng(3)
+    n, p = 400, 15
+    X = rng.binomial(1, 0.2, (n, p)).astype(float)
+    Z = rng.standard_normal((n, 2))
+    eta = -0.5 + 1.0 * X[:, 2] + 0.6 * Z[:, 0] - 0.5 * Z[:, 1]
+    y = (rng.random(n) < 1 / (1 + np.exp(-eta))).astype(float) if family == "binomial" \
+        else rng.poisson(np.exp(eta)).astype(float)
+    common = dict(L=2, max_iter=50, estimate_prior_variance=False, **kw)
+    tau = {f.name: f.default for f in dataclasses.fields(glm.GLMFamilyState)}[
+        "intercept_prior_variance"]  # the covariate factor's prior
+    blk = [CovariateBlock(np.column_stack([np.ones(n), Z]), "1z", prior_variance=tau)]
+    no_icpt = {"estimate_intercept": False}
+    st = fit_glm_susie(X, y, covariate_blocks=blk, **no_icpt, **common)
+    ref = fit_glm_susie(X, y, covariates=Z, **common)
+    sp = fit_glm_susie(jsparse.BCOO.fromdense(jnp.asarray(X)), y, covariate_blocks=blk,
+                       **no_icpt, **common)
+    assert st.converged and int(np.argmax(st.pip)) == 2
+    np.testing.assert_allclose(st.pip, ref.pip, atol=1e-4)
+    np.testing.assert_allclose(st.family_state.covariate_blocks[0].eta,
+                               glm._nuisance_mean(ref.family_state), atol=2e-3)
+    np.testing.assert_allclose(sp.pip, st.pip, atol=1e-10)

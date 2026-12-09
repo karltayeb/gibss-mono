@@ -113,6 +113,7 @@ __all__ = [
     "estimate_intercept_step",
     "estimate_random_intercept_step",
     "estimate_covariate_blocks_step",
+    "predictor_log_mgf",
     "update_row_param_step",
     "update_row_param_loo_index_step",
     "default_schedule",
@@ -498,7 +499,7 @@ def _zero_nuisance_var(fs, n):
     return replace(fs, intercept_var=0.0, nuisance_var=nv)
 
 
-def _offset_var(state, include_intercept_var=True, include_ri_var=True):
+def _offset_var(state, include_intercept_var=True, include_ri_var=True, skip_block=None):
     """Per-row variance of the random offset: the message variance plus the shared
     nuisance factor's variance (the intercept's constant v0, or per-row w_i' V w_i with
     covariates) plus the random intercept's per-row variance. Each is excluded under
@@ -508,8 +509,39 @@ def _offset_var(state, include_intercept_var=True, include_ri_var=True):
     ov = jnp.asarray(state.total_message.var)
     if include_intercept_var and not isinstance(state.total_message, MeanMessage):
         ov = ov + _nuisance_var(fs)
-    ov = ov + _ri_var(state, include_ri_var)
+    ov = ov + _ri_var(state, include_ri_var, skip=skip_block)
     return ov
+
+
+def predictor_log_mgf(data, state):
+    """Per-row log E_q[e^{psi_i}] (n,) of the predictor WITHOUT the base offset
+    (`glm_offset`): every effect, the shared intercept/covariate factor, the random
+    intercept and every covariate block, under the fit's offset law -- the expectation a
+    log-link family's nonparametric baseline is profiled against (the Breslow M-step of
+    `cox_poisson`, dLambda0_k = d_k / sum_{R_k} E_q[e^{psi}]). The factors are independent,
+    so it is the mean plus a sum of zero-mean log-MGFs:
+      point law (no smoother, or the mean-only message)  -- 0: e^{E psi};
+      a Gaussian offset scheme (GH, ...)                  -- ov / 2, ov every factor's
+                                                             per-row variance;
+      exact Q2 Poisson (`PoissonLogNormalOffset`)         -- the effects' mixture log-MGF
+                                                             plus the Gaussian factors' ov / 2."""
+    fs = state.family_state
+    mean = jnp.asarray(state.total_message.mean) + _nuisance_mean(fs) + _ri_mean(fs)
+    mean = jnp.broadcast_to(mean, (data.X.shape[0],))
+    sm = fs.response.smoother if isinstance(fs.response, Smoothed) else None
+    if sm is None or isinstance(state.total_message, MeanMessage):
+        return mean
+    if isinstance(sm, PoissonLogNormalOffset):
+        effects = list(state.single_effects)
+        _, logk = _build_offset_table(data, state, effects, _intercept_ov(state) + _ri_var(state),
+                                      keys=list(range(len(effects))))
+        return mean + jnp.asarray(logk)
+    if sm.takes_row_param or isinstance(
+            sm, (JJEnvelope, PoissonGamma, CharFnOffset, Compress, SampledOffset)):
+        raise NotImplementedError(
+            f"predictor_log_mgf: no closed-form E_q[e^psi] for the {type(sm).__name__} "
+            "offset scheme.")
+    return mean + 0.5 * jnp.asarray(_offset_var(state))
 
 
 def _response_aux(data):
@@ -567,7 +599,8 @@ def _nb_link_shift(data, fs):
     return replace(fs, glm_offset=jnp.asarray(fs.glm_offset) - jnp.log(r), dispersion=r)
 
 
-def _aux(data, state, include_intercept_var=True, include_ri_var=True, exclude_effect=None):
+def _aux(data, state, include_intercept_var=True, include_ri_var=True, exclude_effect=None,
+         skip_block=None):
     """Kernel aux: y; a Smoothed response adds the offset variance (and, for
     row-parameterized schemes under the quadrature/profile kernels, the per-row
     parameter tuned by update_row_param_step -- the jj kernel builds its own
@@ -577,7 +610,8 @@ def _aux(data, state, include_intercept_var=True, include_ri_var=True, exclude_e
     variance by twice the exact zero-mean log-MGF of the effects' mixture laws (its aux
     contract): the OTHER effects for an effect update (`exclude_effect` = the slot being
     refit), all effects for the intercept, plus the homogeneous Gaussian factors the
-    variance would have carried (shared intercept v0, random intercept v_i)."""
+    variance would have carried (shared intercept v0, random intercept v_i).
+    `skip_block` leaves that covariate block's own spread out (mean-field: its update)."""
     y = _response_aux(data)
     fs = state.family_state
     if not isinstance(fs.response, Smoothed):
@@ -585,10 +619,11 @@ def _aux(data, state, include_intercept_var=True, include_ri_var=True, exclude_e
     smoother = fs.response.smoother
     if isinstance(smoother, PoissonGamma) and smoother.offset_law == "mixture":
         gauss = 0.0 if isinstance(state.total_message, MeanMessage) else (
-            (_nuisance_var(fs) if include_intercept_var else 0.0) + _ri_var(state, include_ri_var)
+            (_nuisance_var(fs) if include_intercept_var else 0.0)
+            + _ri_var(state, include_ri_var, skip=skip_block)
         )
         return y, 2.0 * _poisson_gamma_log_mgf(data, state, smoother, exclude_effect, gauss)
-    ov = _offset_var(state, include_intercept_var, include_ri_var)
+    ov = _offset_var(state, include_intercept_var, include_ri_var, skip_block=skip_block)
     if smoother.takes_row_param and fs.kernel != "jj":
         return y, ov, jax.tree_util.tree_map(jnp.asarray, fs.row_param)
     return y, ov
@@ -1658,26 +1693,33 @@ def _random_intercept_gaussian(data, state, order=15, n_iter=50, tol=1e-8):
     nodes = jnp.asarray(nodes_np)
     wts = jnp.exp(jnp.asarray(logw_np)) / jnp.sqrt(jnp.pi)  # GH weights, sum to 1
     aux_o = jax.tree_util.tree_map(lambda a: a[None, ...], aux)  # open GH-node axis
-
-    def smoothed(m, v):
-        sd = jnp.sqrt(2.0 * jnp.maximum(v, 0.0))
-        shft = (total_mean + m)[None, :] + sd[None, :] * nodes[:, None]  # (order, n)
-        _, g, w = response.terms(shft, aux_o)
-        W = wts[:, None]
-        return jnp.sum(W * g, 0), jnp.sum(W * w, 0)  # (n,), (n,)
-
-    def body(s):
-        m, v, _, it = s
-        g, w = smoothed(m, v)
-        prec = jnp.maximum(w + inv_s2, 1e-8)
-        step = jnp.clip((g - inv_s2 * m) / prec, -4.0, 4.0)
-        return m + step, 1.0 / prec, jnp.max(jnp.abs(step)), it + 1
-
     n = data.X.shape[0]
     m0 = _ri_mean(fs)
     m0 = jnp.zeros(n) if jnp.ndim(m0) == 0 else jnp.asarray(m0)
     v0 = fs.random_intercept_var
     v0 = jnp.zeros(n) if v0 is None else jnp.asarray(v0)
+    return _ri_gaussian_solve(total_mean, aux_o, nodes, wts, jnp.asarray(inv_s2), m0, v0,
+                              jnp.asarray(tol), response, n_iter)
+
+
+# The random-intercept solves are hoisted under `@jax.jit` (the response static), like
+# `_intercept_point_solve`: as bare eager `while_loop`s closing over per-sweep arrays they
+# re-traced and re-compiled at the same shapes on every call -- twice a sweep, ~0.6 s
+# each, so a 10-sweep cf_cavi fit with a random intercept took 13 s instead of ~1 s.
+@partial(jax.jit, static_argnames=("response", "n_iter"))
+def _ri_gaussian_solve(total_mean, aux_o, nodes, wts, inv_s2, m0, v0, tol, response, n_iter):
+    """Per-row Gaussian VI for q(b0i) = N(m_i, v_i) against `response` (the offset-table
+    cumulant, or a plain base), GH over each row's own N(m_i, v_i)."""
+    def body(s):
+        m, v, _, it = s
+        sd = jnp.sqrt(2.0 * jnp.maximum(v, 0.0))
+        shft = (total_mean + m)[None, :] + sd[None, :] * nodes[:, None]  # (order, n)
+        _, g, w = response.terms(shft, aux_o)
+        g, w = jnp.sum(wts[:, None] * g, 0), jnp.sum(wts[:, None] * w, 0)
+        prec = jnp.maximum(w + inv_s2, 1e-8)
+        step = jnp.clip((g - inv_s2 * m) / prec, -4.0, 4.0)
+        return m + step, 1.0 / prec, jnp.max(jnp.abs(step)), it + 1
+
     m, v, _, _ = jax.lax.while_loop(
         lambda s: (s[3] < n_iter) & (s[2] > tol), body, (m0, v0, jnp.inf, 0)
     )
@@ -1705,7 +1747,21 @@ def _random_intercept_smoothed(data, state, order=15, n_iter=50, tol=1e-8):
     nodes_np, logw_np = _gh_rule(order)
     nodes = jnp.asarray(nodes_np)[:, None]
     wts = (jnp.exp(jnp.asarray(logw_np)) / jnp.sqrt(jnp.pi))[:, None]  # sum to 1
+    n = data.X.shape[0]
+    m0 = _ri_mean(fs)
+    m0 = jnp.zeros(n) if jnp.ndim(m0) == 0 else jnp.asarray(m0)
+    v0 = fs.random_intercept_var
+    v0 = jnp.broadcast_to(s2, (n,)) if v0 is None else jnp.asarray(v0)
+    mu = jnp.broadcast_to(mu, (n,))
+    ov = jnp.broadcast_to(jnp.asarray(ov, dtype=mu.dtype), (n,))
+    return _ri_smoothed_solve(mu, ov, y_o, nodes, wts, jnp.asarray(inv_s2), m0, v0,
+                              jnp.asarray(tol), base, n_iter)
 
+
+@partial(jax.jit, static_argnames=("base", "n_iter"))
+def _ri_smoothed_solve(mu, ov, y_o, nodes, wts, inv_s2, m0, v0, tol, base, n_iter):
+    """Per-row Gaussian VI for q(b0i) against the base loglik averaged over
+    N(mu_i + m_i, ov_i + v_i) (see `_random_intercept_smoothed`)."""
     def body(s):
         m, v, _, it = s
         shft = (mu + m)[None, :] + jnp.sqrt(2.0 * (ov + v))[None, :] * nodes  # (order, n)
@@ -1715,11 +1771,6 @@ def _random_intercept_smoothed(data, state, order=15, n_iter=50, tol=1e-8):
         step = jnp.clip((g - inv_s2 * m) / prec, -4.0, 4.0)
         return m + step, 1.0 / prec, jnp.max(jnp.abs(step)), it + 1
 
-    n = data.X.shape[0]
-    m0 = _ri_mean(fs)
-    m0 = jnp.zeros(n) if jnp.ndim(m0) == 0 else jnp.asarray(m0)
-    v0 = fs.random_intercept_var
-    v0 = jnp.broadcast_to(s2, (n,)) if v0 is None else jnp.asarray(v0)
     m, v, _, _ = jax.lax.while_loop(
         lambda s: (s[3] < n_iter) & (s[2] > tol), body, (m0, v0, jnp.inf, 0)
     )
@@ -1739,6 +1790,17 @@ def _random_intercept_point(data, state, n_iter=50, tol=1e-8):
     y = _response_aux(data)
     offset = jnp.asarray(state.total_message.mean) + fs.glm_offset + fs.intercept_value
 
+    n = data.X.shape[0]
+    m0 = _ri_mean(fs)
+    m0 = jnp.zeros(n) if jnp.ndim(m0) == 0 else jnp.asarray(m0)
+    offset = jnp.broadcast_to(offset, (n,))
+    return _ri_point_solve(offset, y, jnp.asarray(inv_s2), m0, jnp.asarray(tol), base, n_iter)
+
+
+@partial(jax.jit, static_argnames=("base", "n_iter"))
+def _ri_point_solve(offset, y, inv_s2, m0, tol, base, n_iter):
+    """Per-row Laplace of q(b0i) at the plugged-in mean offset (see
+    `_random_intercept_point`)."""
     def body(s):
         m, _, it = s
         _, g, w = base.terms(offset + m, y)
@@ -1746,9 +1808,6 @@ def _random_intercept_point(data, state, n_iter=50, tol=1e-8):
         step = jnp.clip((g - inv_s2 * m) / prec, -4.0, 4.0)
         return m + step, jnp.max(jnp.abs(step)), it + 1
 
-    n = data.X.shape[0]
-    m0 = _ri_mean(fs)
-    m0 = jnp.zeros(n) if jnp.ndim(m0) == 0 else jnp.asarray(m0)
     m, _, _ = jax.lax.while_loop(
         lambda s: (s[2] < n_iter) & (s[1] > tol), body, (m0, jnp.inf, 0)
     )
@@ -1812,48 +1871,70 @@ def estimate_random_intercept_step(data, state):
 
 
 def _fit_covariate_block(data, state, b, y=None):
-    """Gaussian VI for one covariate block q(alpha_b) = N(m_b, V_b) given every other
-    factor, under the fit's offset law. Exact Q2 CAVI folds the effects' Gaussian mixtures
-    (plus the shared intercept's and the other blocks' spread) into the offset table; the
-    spectral point and Gaussian laws leave the others at their means or as one N(0, ov_i);
-    plug-in Q2 (a plain base) leaves them at their means. `y` overrides the observation
-    leaf (the spectral kernel only; the two-group family's llr). Returns (m, V)."""
+    """Gaussian factor q(alpha_b) = N(m_b, V_b) for one covariate block given every other
+    factor, by the strategy the fit's shared intercept uses (`_estimate_shared_intercept`),
+    on the design Z_b:
+      spectral kernel     -- `_spectral_factor` under the fit's offset law;
+      exact Q2 (table)    -- Gaussian VI against the offset table of every effect;
+      plug-in Q2          -- Gaussian VI at the other effects' mean;
+      vi kernel (merged)  -- Gaussian VI with the offset N(mean, ov) ("gaussian") or its
+                             mean ("point"), merged with the block's own spread;
+      everything else     -- the point/Laplace solve of classic gIBSS (quad / jj kernels,
+                             with or without an offset smoother such as GH).
+    The offset mean is every other factor's mean (own block out); its variance, where the
+    strategy integrates one, every other factor's (own block out, mean-field). `y`
+    overrides the observation leaf (the spectral kernel only; the two-group family's
+    llr). Returns (m, V)."""
     fs = state.family_state
     mode = _cavi_mode(fs)
     sm = getattr(fs.response, "smoother", None)
-    if not isinstance(sm, CharFnSpectral) and (
-            mode not in ("q2", "q2_plugin") or isinstance(sm, SampledOffset)):
+    if mode == "q1" or (mode == "q2" and isinstance(sm, SampledOffset)) or isinstance(
+            sm, PoissonGamma):
         raise NotImplementedError(
-            "covariate_blocks are implemented for Gaussian effects updated by CAVI in Q2 "
-            "(the spectral presets, cf_cavi, compress_cavi, gibss_gaussian); got this fit's "
-            f"mode {mode!r}."
+            "covariate_blocks are not implemented for this fit's mode "
+            f"({mode!r}, {type(sm).__name__}): Q1 free-form CAVI, the sampled kernels and "
+            "the Poisson-Gamma augmentation have no Gaussian-factor route yet."
         )
     total_mean = (
         jnp.asarray(state.total_message.mean) + fs.glm_offset + _nuisance_mean(fs)
         + _ri_mean(fs, skip=b.name)
     )
-    Z = jnp.asarray(b.Z)
+    Z = jnp.asarray(b.Z, dtype=jnp.float64)
     inv_tau = jnp.broadcast_to(1.0 / jnp.asarray(b.prior_variance, dtype=Z.dtype), (Z.shape[1],))
-    others_var = _intercept_ov(state) + _ri_var(state, skip=b.name)
+    m0 = jnp.asarray(b.mean, dtype=Z.dtype)
     if isinstance(sm, CharFnSpectral):
-        return _spectral_factor(data, state, Z, inv_tau, b.mean, total_mean, others_var, y=y)
+        others_var = _intercept_ov(state) + _ri_var(state, skip=b.name)
+        return _spectral_factor(data, state, Z, inv_tau, m0, total_mean, others_var, y=y)
     if y is not None:
         raise NotImplementedError("covariate_blocks with a custom observation leaf need the "
                                   "spectral kernel (CharFnSpectral).")
-    if mode == "q2":
-        effects = list(state.single_effects)
-        aux = _build_offset_table(
-            data, state, effects, others_var, keys=list(range(len(effects)))
+    if mode in ("q2", "q2_plugin"):
+        if mode == "q2":
+            others_var = _intercept_ov(state) + _ri_var(state, skip=b.name)
+            effects = list(state.single_effects)
+            aux = _build_offset_table(
+                data, state, effects, others_var, keys=list(range(len(effects)))
+            )
+        else:
+            aux = _response_aux(data)
+        nodes_np, logw_np = _gh_rule(fs.quadrature_order)
+        wts = jnp.exp(jnp.asarray(logw_np)) / jnp.sqrt(jnp.pi)
+        aux_o = jax.tree_util.tree_map(lambda a: a[None, ...], aux)
+        return _intercept_gaussian_solve(
+            Z, total_mean, aux_o, jnp.asarray(nodes_np), wts, inv_tau, m0,
+            fs.response, 50, 1e-8,
         )
+    if _vi_merged_intercept(fs):
+        yy, ov = _aux(data, state, skip_block=b.name)
+        return _intercept_vi_solve(Z, total_mean, (yy, jnp.asarray(ov)), inv_tau, m0,
+                                   fs.response, 50, 1e-8)
+    response = fs.response
+    if isinstance(response, Smoothed) and isinstance(
+            sm, (CharFnOffset, Compress, PoissonLogNormalOffset)):
+        response, aux = response.base, _response_aux(data)  # null-score freeze, as the intercept
     else:
-        aux = _response_aux(data)
-    nodes_np, logw_np = _gh_rule(fs.quadrature_order)
-    wts = jnp.exp(jnp.asarray(logw_np)) / jnp.sqrt(jnp.pi)
-    aux_o = jax.tree_util.tree_map(lambda a: a[None, ...], aux)
-    return _intercept_gaussian_solve(
-        Z, total_mean, aux_o, jnp.asarray(nodes_np), wts, inv_tau, jnp.asarray(b.mean),
-        fs.response, 50, 1e-8,
-    )
+        aux = _aux(data, state, skip_block=b.name)
+    return _intercept_point_solve(Z, total_mean, aux, inv_tau, m0, response, fs.kernel == "jj")
 
 
 def estimate_covariate_blocks_step(data, state, y=None):

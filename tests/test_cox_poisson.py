@@ -350,3 +350,87 @@ def test_cox_poisson_no_shared_intercept():
     assert st.family_state.estimate_intercept is False
     fit = fit_ibss(d, st, cox_poisson.default_schedule(), max_iter=20)
     assert fit.family_state.intercept_value == 0.0
+
+
+def _survival_with_covariates(seed=1, n=800, p=10):
+    rng = np.random.default_rng(seed)
+    X = (rng.random((n, p)) < 0.2).astype(float)
+    Z = rng.standard_normal((n, 2))
+    eta = 0.8 * X[:, 3] + Z @ np.array([0.5, -0.4])
+    t = rng.exponential(1 / np.exp(eta))
+    c = rng.exponential(2.0, n)
+    return X, Z, np.minimum(t, c), (t <= c).astype(float)
+
+
+def _partial_likelihood_mle(W, time, event):
+    from scipy.optimize import minimize
+
+    o = np.argsort(-time)  # descending: each risk set is a prefix (no ties)
+
+    def neg(beta):
+        e = (W @ beta)[o]
+        return -np.sum(event[o] * (e - np.logaddexp.accumulate(e)))
+
+    return minimize(neg, np.zeros(W.shape[1]), method="BFGS", options={"gtol": 1e-10}).x
+
+
+def test_covariates_and_blocks_land_on_the_partial_likelihood_mle():
+    """Cox-Poisson profiles Lambda0 by the Breslow M-step against the whole predictor
+    psi = X b + Z gamma (+ blocks). With one effect on a flat-ish prior and the point law,
+    its fixed point is the partial-likelihood MLE of (b, gamma) -- whether Z enters as
+    fixed covariates or as a covariate block. (A Breslow step that saw only X b shrank
+    gamma ~9% toward 0: Lambda0 absorbed the part of psi it could not see.)"""
+    from gibss.covariate_blocks import CovariateBlock
+
+    X, Z, time, event = _survival_with_covariates()
+    pl = _partial_likelihood_mle(np.column_stack([X[:, 3], Z]), time, event)
+    common = dict(event_time=time, event_type=event, L=1, estimate_prior_variance=False,
+                  prior_variance=100.0, max_iter=100, tol=1e-8)
+    for kw in ({"covariates": Z},
+               {"covariate_blocks": [CovariateBlock(Z, "z", prior_variance=1e6)]}):
+        st = cox_poisson.fit_cox_susie(X, **kw, **common)
+        fs = st.family_state
+        eta_z = fs.covariate_blocks[0].eta if fs.covariate_blocks else fs.covariate_eta
+        gamma = np.linalg.lstsq(Z, np.asarray(eta_z), rcond=None)[0]
+        e = st.single_effects[0]
+        j = int(np.argmax(e.alpha))
+        assert st.converged and j == 3
+        np.testing.assert_allclose([float(e.mu[j]), *gamma], pl, atol=2e-4)
+
+
+def test_breslow_uses_the_offset_law():
+    """Under a Gaussian offset (GH) the Breslow step profiles against
+    E_q[e^psi] = e^{E psi + ov/2}: the same fixed point as the point law up to the
+    posterior spread, and a covariate block agrees with fixed covariates there too."""
+    from gibss.covariate_blocks import CovariateBlock
+
+    X, Z, time, event = _survival_with_covariates()
+    common = dict(event_time=time, event_type=event, L=1, estimate_prior_variance=False,
+                  prior_variance=100.0, max_iter=100, tol=1e-8, offset_integration="gh")
+    a = cox_poisson.fit_cox_susie(X, covariates=Z, **common)
+    b = cox_poisson.fit_cox_susie(
+        X, covariate_blocks=[CovariateBlock(Z, "z", prior_variance=1e6)], **common)
+    from gibss import glm
+
+    ov = np.asarray(glm._offset_var(a))
+    assert ov.min() > 0  # the posterior spread is in the Breslow input
+    np.testing.assert_allclose(b.family_state.covariate_blocks[0].eta,
+                               a.family_state.covariate_eta, atol=5e-3)
+    np.testing.assert_allclose(b.pip, a.pip, atol=1e-6)
+
+
+def test_covariates_spanning_the_intercept_are_refused():
+    """The baseline absorbs any constant in psi: a design spanning the ones vector (a
+    constant column, or every level of a factor) is refused, as covariates or as a block."""
+    import pytest
+
+    from gibss.covariate_blocks import CovariateBlock
+
+    X, Z, time, event = _survival_with_covariates(n=200)
+    levels = np.column_stack([Z[:, 0] > 0, Z[:, 0] <= 0]).astype(float)
+    for bad in (np.column_stack([np.ones(200), Z]), levels):
+        with pytest.raises(ValueError, match="spans the intercept"):
+            cox_poisson.fit_cox_susie(X, event_time=time, event_type=event, L=1, covariates=bad)
+        with pytest.raises(ValueError, match="spans the intercept"):
+            cox_poisson.fit_cox_susie(X, event_time=time, event_type=event, L=1,
+                                      covariate_blocks=[CovariateBlock(bad, "bad")])

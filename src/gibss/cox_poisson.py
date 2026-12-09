@@ -61,6 +61,7 @@ from typing import Any
 
 import jax
 import jax.numpy as jnp
+import numpy as np
 
 from . import glm
 from .cox import (
@@ -189,12 +190,16 @@ def set_null_baseline_step(data, state):
 
 
 def update_breslow_step(data, state):
-    """Refresh the per-row base offset log Lambda0(t_i) from the FULL predictor (all
-    effects; no intercept -- Lambda0 absorbs the baseline scale). The Breslow analog
-    of `glm.update_row_param_step`: the coupling functional is per-row engine state,
-    everything the kernels see stays per-observation."""
+    """Refresh the per-row base offset log Lambda0(t_i): the Breslow M-step against the
+    whole variational posterior, dLambda0(T_k) = d_k / sum_{j in R(T_k)} E_q[e^{psi_j}],
+    psi = every effect + the covariate factor + every covariate block (+ the random
+    intercept), E_q under the fit's offset law (`glm.predictor_log_mgf`: e^{E psi} under
+    the point law, e^{E psi + ov/2} under a Gaussian offset). It is the coordinate maximum
+    of the expected Poisson log-likelihood in Lambda0 (linear in E_q[e^psi], no Jensen
+    step). No intercept: Lambda0 absorbs the baseline scale. The Breslow analog of
+    `glm.update_row_param_step`."""
     fs = state.family_state
-    log_l0 = breslow_log_cumhaz(data.fixed, jnp.asarray(state.total_message.mean))
+    log_l0 = breslow_log_cumhaz(data.fixed, glm.predictor_log_mgf(data, state))
     return replace(state, family_state=replace(fs, glm_offset=log_l0))
 
 
@@ -313,9 +318,10 @@ def update_effect_index_step(data, l, state):
     # PL read-out, polished to the per-feature PL MAP; the PL offset is the LOO
     # predictor WITHOUT the Breslow glm_offset (the PL has no baseline).
     ipv = 1.0 / effect.prior_variance
-    mu, dll, prec_pl, pl_null = _pl_fit(
-        data, jnp.asarray(state.total_message.mean), mu, effect.prior_variance
-    )
+    rest = (jnp.asarray(state.total_message.mean) + glm._nuisance_mean(fs)
+            + glm._ri_mean(fs))  # the other effects, the covariate factor and the blocks
+    rest = jnp.broadcast_to(rest, (jnp.asarray(state.total_message.mean).shape[0],))
+    mu, dll, prec_pl, pl_null = _pl_fit(data, rest, mu, effect.prior_variance)
     v_pl = 1.0 / prec_pl
     log_bf = dll - 0.5 * mu**2 * ipv - 0.5 * jnp.log(effect.prior_variance * prec_pl)
     ckl = dll - 0.5 * (prec_pl - ipv) * v_pl - log_bf  # Laplace-consistent E_q[dll]
@@ -327,15 +333,35 @@ def update_effect_index_step(data, l, state):
     return replace_effect_in_gibss_state(state, l, new_effect)
 
 
+def _check_no_intercept_direction(Z, what):
+    """Raise if the ones vector lies in Z's column span: that direction is the baseline's
+    (Lambda0 absorbs any constant in psi), so its coefficient is not identified."""
+    Z = np.asarray(Z, dtype=float)
+    Z = Z[:, None] if Z.ndim == 1 else Z
+    one = np.ones(Z.shape[0])
+    coef, *_ = np.linalg.lstsq(Z, one, rcond=None)
+    if np.linalg.norm(one - Z @ coef) <= 1e-8 * np.sqrt(Z.shape[0]):
+        raise ValueError(
+            f"{what} spans the intercept (a constant column, or columns summing to one, "
+            "e.g. every level of a factor): in Cox the baseline hazard absorbs any "
+            "constant in the predictor, so that direction is not identified. Drop a "
+            "column (a reference level) or center them.")
+
+
 def initialize_state(
     data, L=1, response: ResponseModel = Poisson(), family_state_kwargs=None,
     prior_variance=1.0,
 ):
     """Engine state for Cox-Poisson. `response` must be Poisson or a Smoothed
     elaboration of it (e.g. `Smoothed(Poisson(), GH(5))` for offset-integrated Cox).
-    No shared intercept: the Breslow baseline absorbs it."""
+    No shared intercept: the Breslow baseline absorbs it -- so neither the covariates nor
+    a covariate block may span the ones vector."""
     kw = {"estimate_intercept": False}
     kw.update({} if family_state_kwargs is None else dict(family_state_kwargs))
+    if getattr(data, "covariates", None) is not None:
+        _check_no_intercept_direction(data.covariates, "covariates")
+    for b in kw.get("covariate_blocks", ()):
+        _check_no_intercept_direction(b.Z, f"covariate block {b.name!r}")
     return glm.initialize_state(
         data, L=L, response=response, family_state_kwargs=kw, prior_variance=prior_variance
     )
@@ -533,6 +559,8 @@ def fit_cox_susie(
     offset_quadrature_points=15,
     center=None,
     covariates=None,  # fixed (n, k) covariates Z (poisson only): eta = Z gamma + sum_l X b_l
+    covariate_blocks=(),  # CovariateBlocks (poisson only): each Z_b alpha_b its own Gaussian
+    # factor and prior (glm.fit_glm_susie's); like covariates, none may span the intercept
     schedule=None,
 ):
     """One-call Cox proportional-hazards SuSiE. Returns the fitted `GIBSSState`.
@@ -589,8 +617,8 @@ def fit_cox_susie(
                 )
             if offset_integration != "none":
                 raise NotImplementedError("offset integration with interval rows")
-            if covariates is not None:
-                raise NotImplementedError("covariates with interval rows")
+            if covariates is not None or covariate_blocks:
+                raise NotImplementedError("covariates / covariate_blocks with interval rows")
             data = prep_rank_data(X, bins=_rank_bins(ranking, bins, top_k),
                                   direction=direction, ties=ties, center=center)
             state = initialize_grouped_state(
@@ -605,6 +633,11 @@ def fit_cox_susie(
         # a d >= 2 last block censored under exact ties); the standard path fits it
         event_time, event_type = ctx.fit_time, (ctx.row_kind != CENSORED).astype(float)
     baseline = "profiled" if baseline is None else baseline
+    if covariate_blocks:
+        if method != "poisson":
+            raise ValueError("covariate_blocks need method='poisson' (the partial likelihood "
+                             "stack has no Gaussian factors).")
+        fs_kwargs["covariate_blocks"] = tuple(covariate_blocks)
     if method == "poisson":
         if offset_integration == "none":
             response = Poisson()
