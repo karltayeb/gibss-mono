@@ -1304,7 +1304,7 @@ def _spectral_factor_newton(W, total_mean, aux, inv_tau, m_init, ref, base, n_it
     return m, V
 
 
-def _spectral_factor(data, state, W, inv_tau, m_init, total_mean, offset_var):
+def _spectral_factor(data, state, W, inv_tau, m_init, total_mean, offset_var, y=None):
     """A Gaussian factor q = N(m, V) over the dense design W (the shared intercept, the
     intercept + covariates, a covariate block) under the spectral kernel: the offset is
     every single effect (their CF under the smoother's `offset_law`: the mixture product,
@@ -1312,12 +1312,14 @@ def _spectral_factor(data, state, W, inv_tau, m_init, total_mean, offset_var):
     `offset_var` (the other factors' spread; dropped under the point law). One CF
     implementation for every law and every factor, on the effects' grid ladder: climbs a
     rung while `row_terms_error` at the solution exceeds the smoother's `alias_tol`.
-    Returns (m, V)."""
+    `y` overrides the observation leaf (default `_response_aux(data)`; the two-group
+    family passes its llr). Returns (m, V)."""
     fs = state.family_state
     sm, base = fs.response.smoother, fs.response.base
     effects = list(state.single_effects)
     others = [(e.alpha, e.mu, e.var) for e in effects]
-    n = jnp.shape(jnp.asarray(data.y))[0]
+    n = data.X.shape[0]
+    y = _response_aux(data) if y is None else y
     W = jnp.asarray(W, dtype=jnp.float64)
     total_mean = jnp.broadcast_to(jnp.asarray(total_mean, dtype=jnp.float64), (n,))
     inv_tau = jnp.broadcast_to(jnp.asarray(inv_tau, dtype=jnp.float64), (W.shape[1],))
@@ -1326,7 +1328,7 @@ def _spectral_factor(data, state, W, inv_tau, m_init, total_mean, offset_var):
     ntau = None
     for _ in range(sm.max_refits + 1):
         aux = sm.build_spectral_aux(
-            base, _response_aux(data), data.X, others, total_mean + W @ m, ones_design(n),
+            base, y, data.X, others, total_mean + W @ m, ones_design(n),
             (jnp.zeros(1), jnp.full(1, float(jnp.max(rv)))), offset_var=offset_var,
             colmean=getattr(data, "column_center", None), keys=list(range(len(effects))),
             ntau=ntau,
@@ -1809,16 +1811,18 @@ def estimate_random_intercept_step(data, state):
     )
 
 
-def _fit_covariate_block(data, state, b):
+def _fit_covariate_block(data, state, b, y=None):
     """Gaussian VI for one covariate block q(alpha_b) = N(m_b, V_b) given every other
     factor, under the fit's offset law. Exact Q2 CAVI folds the effects' Gaussian mixtures
     (plus the shared intercept's and the other blocks' spread) into the offset table; the
     spectral point and Gaussian laws leave the others at their means or as one N(0, ov_i);
-    plug-in Q2 (a plain base) leaves them at their means. Returns (m, V)."""
+    plug-in Q2 (a plain base) leaves them at their means. `y` overrides the observation
+    leaf (the spectral kernel only; the two-group family's llr). Returns (m, V)."""
     fs = state.family_state
     mode = _cavi_mode(fs)
     sm = getattr(fs.response, "smoother", None)
-    if mode not in ("q2", "q2_plugin") or isinstance(sm, SampledOffset):
+    if not isinstance(sm, CharFnSpectral) and (
+            mode not in ("q2", "q2_plugin") or isinstance(sm, SampledOffset)):
         raise NotImplementedError(
             "covariate_blocks are implemented for Gaussian effects updated by CAVI in Q2 "
             "(the spectral presets, cf_cavi, compress_cavi, gibss_gaussian); got this fit's "
@@ -1832,7 +1836,10 @@ def _fit_covariate_block(data, state, b):
     inv_tau = jnp.broadcast_to(1.0 / jnp.asarray(b.prior_variance, dtype=Z.dtype), (Z.shape[1],))
     others_var = _intercept_ov(state) + _ri_var(state, skip=b.name)
     if isinstance(sm, CharFnSpectral):
-        return _spectral_factor(data, state, Z, inv_tau, b.mean, total_mean, others_var)
+        return _spectral_factor(data, state, Z, inv_tau, b.mean, total_mean, others_var, y=y)
+    if y is not None:
+        raise NotImplementedError("covariate_blocks with a custom observation leaf need the "
+                                  "spectral kernel (CharFnSpectral).")
     if mode == "q2":
         effects = list(state.single_effects)
         aux = _build_offset_table(
@@ -1849,11 +1856,12 @@ def _fit_covariate_block(data, state, b):
     )
 
 
-def estimate_covariate_blocks_step(data, state):
+def estimate_covariate_blocks_step(data, state, y=None):
     """Update every covariate block in turn (each sees the others' current factors), then
-    EM-update the prior of the blocks that estimate it. Once per sweep (before_sweep)."""
+    EM-update the prior of the blocks that estimate it. Once per sweep (before_sweep). `y`
+    overrides the observation leaf (see `_fit_covariate_block`)."""
     for i, b in enumerate(getattr(state.family_state, "covariate_blocks", ())):
-        m, V = _fit_covariate_block(data, state, b)
+        m, V = _fit_covariate_block(data, state, b, y=y)
         tau = b.prior_variance
         if b.estimate_prior_variance:
             tau = block_prior_em(m, V, tau, b.max_prior_variance)

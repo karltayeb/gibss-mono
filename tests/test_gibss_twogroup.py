@@ -458,3 +458,110 @@ def test_mixture_update_is_the_coordinate_maximum(f1):
         llr = TG._llr(nfs.f0, g1, data)
     more = replace(new, family_state=replace(nfs, f1=g1, llr=llr))
     assert TG.compute_elbo(data, more) - TG.compute_elbo(data, new) < 1e-5
+
+
+def _block_sim(seed=2, n=60, p=4):
+    rng = np.random.default_rng(seed)
+    X = (rng.random((n, p)) < 0.3).astype(float)
+    Zb = rng.standard_normal((n, 2))
+    z = rng.random(n) < 1 / (1 + np.exp(-(-1.5 + 2.0 * X[:, 1] + 0.8 * Zb[:, 0])))
+    bhat = np.where(z, rng.normal(0, 3, n), 0) + rng.normal(size=n)
+    return X, Zb, bhat, np.ones(n)
+
+
+def _mixture_response():
+    return Smoothed(TwoGroupMarginal(), CharFnSpectral(offset_law="mixture"))
+
+
+def test_compute_elbo_with_a_block_matches_enumeration():
+    """With a covariate block, psi_i gains z_i' alpha ~ N(z_i' m_b, z_i' V_b z_i) and the
+    ELBO the block's KL: `compute_elbo` matches the enumerated product mixture with the
+    block's mean and spread added (fine trapezoid rule), and rises along a fit."""
+    import itertools
+
+    from gibss.covariate_blocks import CovariateBlock
+
+    X, Zb, bhat, se = _block_sim()
+    n, p = X.shape
+    kw = dict(f0=PointMass(), f1=Normal(scale=3.0, estimate_scale=True), L=2,
+              response=_mixture_response(),
+              covariate_blocks=[CovariateBlock(Zb, "zb", prior_variance=2.0)])
+    st = _fit(X, bhat, se, max_iter=4, **kw)
+    data = TG.prep_data(X, bhat=bhat, se=se)
+    fs = st.family_state
+    blk = fs.covariate_blocks[0]
+    m0, v0, tau = fs.intercept_value, fs.intercept_var, fs.intercept_prior_variance
+    Xt, llr = np.asarray(data.X), np.asarray(fs.llr)
+    eta0 = m0 + np.asarray(fs.glm_offset) + Zb @ np.asarray(blk.mean)
+    var0 = v0 + np.sum((Zb @ np.asarray(blk.cov)) * Zb, axis=1)
+    t = np.linspace(-14.0, 14.0, 4001)
+    w_t = np.exp(-t**2) * (t[1] - t[0]) / np.sqrt(np.pi)
+    marginal = 0.0
+    for combo in itertools.product(range(p), repeat=2):
+        w, m, v = 1.0, eta0.copy(), var0.copy()
+        for e, j in zip(st.single_effects, combo):
+            w *= float(e.alpha[j])
+            m = m + Xt[:, j] * float(e.mu[j])
+            v = v + Xt[:, j] ** 2 * float(e.var[j])
+        q = m[:, None] + np.sqrt(2 * v)[:, None] * t
+        marginal += w * ((np.logaddexp(0, q + llr[:, None]) - np.logaddexp(0, q)) @ w_t).sum()
+    base = float(np.sum(fs.f0.log_likelihood_nm(bhat, se)))
+    kl = sum(float(e.kl) for e in st.single_effects) + float(blk.kl)
+    kl0 = 0.5 * (np.log(tau / v0) + (v0 + m0**2) / tau - 1.0)
+    np.testing.assert_allclose(TG.compute_elbo(data, st), marginal + base - kl - kl0, atol=1e-9)
+    trace = [TG.compute_elbo(data, _fit(X, bhat, se, max_iter=k, **kw)) for k in range(1, 6)]
+    assert np.all(np.diff(trace) > -1e-9)
+
+
+def test_block_update_is_the_coordinate_maximum():
+    """Under the exact law the block update raises the collapsed ELBO from a displaced
+    start, and its result is a maximum: moving the mean or scaling the covariance lowers
+    `compute_elbo`. (Its rows A(psi + llr) - A(psi) have indefinite curvature, unlike
+    the logistic blocks.)"""
+    from dataclasses import replace
+
+    import jax.numpy as jnp
+
+    from gibss.covariate_blocks import CovariateBlock, block_kl
+
+    X, Zb, bhat, se = _block_sim(seed=3, n=400, p=8)
+    data = TG.prep_data(X, bhat=bhat, se=se)
+    st = TG.fit(X, bhat, se, L=2, max_iter=3, response=_mixture_response(),
+                covariate_blocks=[CovariateBlock(Zb, "zb", prior_variance=2.0)])
+    fs = st.family_state
+    Zj = jnp.asarray(Zb)
+
+    def with_block(m, V):
+        b = fs.covariate_blocks[0]
+        nb = replace(b, mean=m, cov=V, eta=Zj @ m, row_var=jnp.sum((Zj @ V) * Zj, axis=1),
+                     kl=float(block_kl(m, V, b.prior_variance)))
+        return replace(st, family_state=replace(fs, covariate_blocks=(nb,)))
+
+    b = fs.covariate_blocks[0]
+    off = with_block(b.mean + 0.4, b.cov)
+    up = TG.update_covariate_blocks_step(data, off)
+    F = TG.compute_elbo(data, up)
+    assert F > TG.compute_elbo(data, off) + 0.1
+    bu = up.family_state.covariate_blocks[0]
+    for m, V in [(bu.mean + jnp.array([0.05, 0.0]), bu.cov), (bu.mean - jnp.array([0.0, 0.05]), bu.cov),
+                 (bu.mean, 1.3 * bu.cov), (bu.mean, 0.7 * bu.cov)]:
+        assert TG.compute_elbo(data, with_block(m, V)) < F
+
+
+def test_a_block_with_a_vanishing_prior_is_inert():
+    from gibss.covariate_blocks import CovariateBlock
+
+    # the prior variances are fixed: the profiled search stops at 1% in sigma^2, so a
+    # negligible change can move it along a different path (~1e-6 in PIP)
+    X, Zb, bhat, se = _block_sim(seed=4, n=300, p=6)
+    kw = dict(L=2, max_iter=4, response=_mixture_response(),
+              family_state_kwargs={"estimate_prior_variance": False})
+    ref = TG.fit(X, bhat, se, **kw)
+    st = TG.fit(X, bhat, se, covariate_blocks=[CovariateBlock(Zb, "zb", prior_variance=1e-10)],
+                **kw)
+    np.testing.assert_allclose(np.asarray(st.pip), np.asarray(ref.pip), atol=1e-6)
+    # b0 to 1e-5: the block's 1e-10 spread can size the CF grid differently, which moves
+    # the ELBO at the grid's accuracy (~5e-8 nats here), not the model
+    assert abs(st.family_state.intercept_value - ref.family_state.intercept_value) < 1e-5
+    np.testing.assert_allclose(st.family_state.elbo_history, ref.family_state.elbo_history,
+                               atol=1e-6)

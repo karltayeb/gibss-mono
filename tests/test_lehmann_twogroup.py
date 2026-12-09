@@ -161,3 +161,26 @@ def test_rejects_bad_inputs():
         lt.fit_lehmann_twogroup_susie(X, rank, direction="up")
     with pytest.raises(ValueError, match="intercept"):
         lt.fit_lehmann_twogroup_susie(X, rank, family_state_kwargs={"estimate_intercept": True})
+
+
+def test_covariate_block_from_a_ranking():
+    """A covariate block in the Lehmann two-group (no exact ELBO: f0 is never
+    parameterized): the fit recovers the gene-level covariates' signs from the ranking
+    alone, and a block with a vanishing prior leaves the fit unchanged."""
+    from gibss.covariate_blocks import CovariateBlock
+
+    rng = np.random.default_rng(0)
+    n, p = 1500, 12
+    X = (rng.random((n, p)) < 0.1).astype(float)
+    Z = rng.standard_normal((n, 2))
+    z = rng.random(n) < 1 / (1 + np.exp(-(-2.0 + 2.5 * X[:, 4] + 0.8 * Z[:, 0] - 0.6 * Z[:, 1])))
+    pv = np.clip(np.where(z, rng.beta(0.15, 1.0, n), rng.random(n)), 1e-300, 1.0)
+    kw = dict(ranking=pv, omega=1.5, pi=0.15, L=2, max_iter=15,
+              family_state_kwargs={"estimate_prior_variance": False})
+    ref = lt.fit_lehmann_twogroup_susie(X, **kw)
+    st = lt.fit_lehmann_twogroup_susie(X, covariate_blocks=[CovariateBlock(Z, "zb", 4.0)], **kw)
+    m = np.asarray(st.family_state.covariate_blocks[0].mean)
+    assert m[0] > 0.4 and m[1] < -0.2
+    inert = lt.fit_lehmann_twogroup_susie(
+        X, covariate_blocks=[CovariateBlock(Z, "zb", 1e-10)], **kw)
+    np.testing.assert_allclose(np.asarray(inert.pip), np.asarray(ref.pip), atol=1e-6)

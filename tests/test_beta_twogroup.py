@@ -174,3 +174,52 @@ def test_mixture_recovers_gene_set_and_mixture_shape():
     for q in (1e-6, 1e-3, 0.05):
         fitted = mass * sum(w * q**a for w, a in zip(f1.weights, f1.grid))
         np.testing.assert_allclose(fitted, np.sum(z & (u <= q)), rtol=0.1)
+
+
+def _block_pvalues(seed=0, n=1000, p=12):
+    rng = np.random.default_rng(seed)
+    X = (rng.random((n, p)) < 0.1).astype(float)
+    Z = rng.standard_normal((n, 2))
+    z = rng.random(n) < _sig(-2.0 + 2.5 * X[:, 4] + 0.8 * Z[:, 0] - 0.6 * Z[:, 1])
+    pv = np.clip(np.where(z, rng.beta(0.15, 1.0, n), rng.random(n)), 1e-300, 1.0)
+    return X, Z, pv
+
+
+def test_covariate_block_is_a_coordinate_maximum_of_the_elbo():
+    """A covariate block in the Beta two-group runs through the same llr interface as
+    twogroup's: under the exact law its update is a maximum of the collapsed ELBO
+    (moving the mean or scaling the covariance lowers it), the joint (b0, f1) step sees
+    the block, and the fit recovers the covariates' direction."""
+    from dataclasses import replace
+
+    import jax.numpy as jnp
+
+    from gibss.cf_spectral import CharFnSpectral
+    from gibss.covariate_blocks import CovariateBlock, block_kl
+    from gibss.response import Smoothed, TwoGroupMarginal
+
+    X, Z, pv = _block_pvalues()
+    st = bt.fit_beta_twogroup_susie(
+        X, pv, L=2, form="mixture", max_iter=10,
+        response=Smoothed(TwoGroupMarginal(), CharFnSpectral(offset_law="mixture")),
+        covariate_blocks=[CovariateBlock(Z, "zb", prior_variance=4.0)])
+    data = bt.prep_data(X, pv, center=True)
+    fs = st.family_state
+    blk = fs.covariate_blocks[0]
+    assert np.asarray(blk.mean)[0] > 0.3 and np.asarray(blk.mean)[1] < -0.2
+    assert np.all(np.diff(fs.elbo_history) > -1e-9)
+    # the nuisance step ran after the block step and moved b0/f1: re-solve the block
+    st = twogroup.update_covariate_blocks_step(data, st)
+    fs = st.family_state
+    blk = fs.covariate_blocks[0]
+    F = twogroup.compute_elbo(data, st)
+    Zj = jnp.asarray(Z)
+
+    def moved(m, V):
+        nb = replace(blk, mean=m, cov=V, eta=Zj @ m, row_var=jnp.sum((Zj @ V) * Zj, axis=1),
+                     kl=float(block_kl(m, V, blk.prior_variance)))
+        return twogroup.compute_elbo(data, replace(st, family_state=replace(fs, covariate_blocks=(nb,))))
+
+    for m, V in [(blk.mean + jnp.array([0.05, 0.0]), blk.cov), (blk.mean, 1.3 * blk.cov),
+                 (blk.mean, 0.7 * blk.cov)]:
+        assert moved(m, V) < F

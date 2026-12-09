@@ -118,6 +118,8 @@ __all__ = [
     "update_effect_index_step",
     "update_intercept_step",
     "update_mixture_step",
+    "update_covariate_blocks_step",
+    "psi_rest",
     "default_schedule",
 ]
 
@@ -241,6 +243,21 @@ def _aux(data, state, include_intercept_var=True):
     return llr, glm._offset_var(state, include_intercept_var)
 
 
+def psi_rest(state):
+    """The mean of psi without b0, (n,): the effects' message mean, `glm_offset` and every
+    covariate block's Z_b m_b. b0's mean is added by each caller (the b0 update integrates
+    q(b0) itself)."""
+    fs = state.family_state
+    rest = (fs.glm_offset + jnp.asarray(state.total_message.mean)
+            + glm._blocks_sum(fs, "eta", None))
+    return jnp.broadcast_to(jnp.asarray(rest, dtype=float), jnp.shape(state.total_message.mean))
+
+
+def _blocks_var(fs):
+    """Per-row variance of the covariate blocks' contribution to psi (0.0 without blocks)."""
+    return glm._blocks_sum(fs, "row_var", None)
+
+
 def compute_Ez(state, include_intercept_var=True, data=None):
     """Posterior non-null probability E[z_i | data] = E_q[sigmoid(eta_i + o_i + llr_i)],
     eta the posterior-mean predictor and o the zero-mean offset under the fit's offset
@@ -249,7 +266,7 @@ def compute_Ez(state, include_intercept_var=True, data=None):
     E-step and the effect fits see one model. `data` is needed under the mixture law
     (the offset's CF is built from the design)."""
     fs = state.family_state
-    eta = fs.intercept_value + fs.glm_offset + jnp.asarray(state.total_message.mean)
+    eta = fs.intercept_value + psi_rest(state)
     law = offset_rule(state, include_intercept_var, data)
     return expect_sigmoid(law, eta + jnp.asarray(fs.llr))
 
@@ -347,7 +364,8 @@ def offset_rule(state, include_intercept_var=True, data=None, reach_var=0.0):
     point law; GH of `quadrature_order` over the message variance (plus the intercept's
     unless excluded) under the Gaussian law (the spectral default, or a GH smoother); the
     exact CF of all L effects' mixtures (+ the intercept's N(0, v0) unless excluded) under
-    the spectral mixture law, which needs `data`."""
+    the spectral mixture law, which needs `data`. The covariate blocks' per-row spread is
+    in the offset under the Gaussian and mixture laws (their means are in `psi_rest`)."""
     fs = state.family_state
     sm = _spectral(fs)
     if not isinstance(fs.response, Smoothed) or (sm is not None and sm.offset_law == "point"):
@@ -360,7 +378,7 @@ def offset_rule(state, include_intercept_var=True, data=None, reach_var=0.0):
             )
         colmean = getattr(data, "column_center", None)
         effects = [(e.alpha, e.mu, e.var) for e in state.single_effects]
-        ov = glm._nuisance_var(fs) if include_intercept_var else 0.0
+        ov = (glm._nuisance_var(fs) if include_intercept_var else 0.0) + _blocks_var(fs)
         return OffsetLaw(**sm.sigmoid_law(
             data.X, effects, sm.design(data.X, colmean), offset_var=ov, colmean=colmean,
             reach_var=reach_var))
@@ -430,8 +448,7 @@ def update_mixture_step(data, state, max_steps=500, tol=1e-8):
     solved directly (`_maximize_f1_weights`); EM covers the rest."""
     fs = state.family_state
     law = offset_rule(state, include_intercept_var=True, data=data)
-    eta = fs.intercept_value + fs.glm_offset + jnp.asarray(state.total_message.mean)
-    eta = jnp.broadcast_to(jnp.asarray(eta, dtype=float), (data.bhat.shape[0],))
+    eta = fs.intercept_value + psi_rest(state)
     f0, f1, llr = fs.f0, fs.f1, jnp.asarray(fs.llr)
 
     def objective(f0, llr):
@@ -497,8 +514,7 @@ def estimate_intercept(data, state):
     effects and v0 -> 0 this is the classic penalized base rate pi1 = sum(ez) / (n +
     penalty)."""
     fs = state.family_state
-    rest = jnp.asarray(state.total_message.mean) + fs.glm_offset
-    rest = jnp.broadcast_to(jnp.asarray(rest, dtype=float), (data.bhat.shape[0],))
+    rest = psi_rest(state)
     tau = float(fs.intercept_prior_variance)
     law = offset_rule(state, include_intercept_var=False, data=data, reach_var=tau)
     args = (rest, law, jnp.asarray(fs.llr), float(fs.nullweight - 1.0), tau)
@@ -550,6 +566,20 @@ def update_effect_index_step(data, l, state):
     return update_prior_variance_index_step(data, l, state)
 
 
+def update_covariate_blocks_step(data, state):
+    """Each covariate block's factor q(alpha_b) = N(m_b, V_b) by Gaussian VI on the
+    collapsed ELBO, every other factor fixed (`glm._spectral_factor` with the llr as the
+    observation leaf: the rows are A(psi + llr) - A(psi)), under the fit's offset law;
+    then the blocks' prior EM. Spectral kernel only."""
+    fs = state.family_state
+    if not fs.covariate_blocks:
+        return state
+    if _spectral(fs) is None:
+        raise NotImplementedError(
+            "two-group covariate_blocks need the spectral kernel (the default response).")
+    return glm.estimate_covariate_blocks_step(data, state, y=jnp.asarray(fs.llr))
+
+
 def check_elbo_convergence_step(data, prev_state, state):
     """Stop when a sweep changes the collapsed ELBO (`compute_elbo`, exact under every
     offset law) by less than `elbo_tolerance` nats. The ELBO is what every update ascends
@@ -584,8 +614,9 @@ def compute_elbo(data, state, *, return_breakdown=False):
         F = sum_i E_q[A(psi_i + llr_i) - A(psi_i) + log f0(y_i)] - sum_l KL(q_l || g_l)
             + (nullweight - 1) E_q log sigmoid(-b0) - KL(q(b0) || N(0, tau)),
 
-    `psi_i = b0 + glm_offset_i + sum_l x_i b_l`, b0 ~ q(b0) = N(intercept_value,
-    intercept_var). Every effect is integrated under its exact Gaussian-mixture law and
+    `psi_i = b0 + glm_offset_i + sum_l x_i b_l + sum_b z_bi' alpha_b`, b0 ~ q(b0) =
+    N(intercept_value, intercept_var), each covariate block alpha_b ~ N(m_b, V_b) (its KL
+    in `kl`). Every effect is integrated under its exact Gaussian-mixture law and
     b0 under q(b0) (`CharFnSpectral.sigmoid_law`, the CF identity for the cumulant),
     whatever law the fit used, so point, Gaussian and mixture fits are scored by the same
     functional. Exact up to the CF quadrature. Returns the ELBO as a float, or a
@@ -603,9 +634,8 @@ def compute_elbo(data, state, *, return_breakdown=False):
     colmean = getattr(data, "column_center", None)
     sm = CharFnSpectral()
     law = OffsetLaw(**sm.sigmoid_law(data.X, effects, sm.design(data.X, colmean),
-                                     colmean=colmean))
-    rest = fs.glm_offset + jnp.asarray(state.total_message.mean)
-    rest = jnp.broadcast_to(jnp.asarray(rest, dtype=float), (data.bhat.shape[0],))
+                                     offset_var=_blocks_var(fs), colmean=colmean))
+    rest = psi_rest(state)
     tau = float(fs.intercept_prior_variance)
     m0, v0 = float(fs.intercept_value), float(fs.intercept_var)
     marginal = float(jnp.sum(expect_marginal(law_plus(law, v0), m0 + rest,
@@ -614,6 +644,7 @@ def compute_elbo(data, state, *, return_breakdown=False):
                                          float(fs.nullweight - 1.0), tau)) - marginal
     base_measure = float(jnp.sum(fs.f0.log_likelihood_nm(data.bhat, data.se)))
     kl = float(sum(float(e.kl) for e in state.single_effects))
+    kl += float(sum(float(b.kl) for b in fs.covariate_blocks))
     expected = marginal + base_measure
     elbo = expected - kl + b0_terms
     if return_breakdown:
@@ -627,7 +658,7 @@ def log_likelihood(data, state):
     integrated). Includes the eta-free log f0 base measure, so values are
     comparable across f0/f1 updates."""
     fs = state.family_state
-    eta = fs.intercept_value + fs.glm_offset + jnp.asarray(state.total_message.mean)
+    eta = fs.intercept_value + psi_rest(state)
     ll = TwoGroupMarginal().terms(eta, jnp.asarray(fs.llr))[0]
     return float(jnp.sum(ll + fs.f0.log_likelihood_nm(data.bhat, data.se)))
 
@@ -705,7 +736,7 @@ def initialize_state(
     state = GIBSSState(
         single_effects=[_empty_effect(p, prior_variance) for _ in range(L)],
         total_message=Message(jnp.zeros(n), jnp.zeros(n)),
-        family_state=TwoGroupFamilyState(**kw),
+        family_state=glm._init_covariate_blocks(TwoGroupFamilyState(**kw), n),
     )
     return _init_em(data, state)
 
@@ -726,6 +757,8 @@ def fit_twogroup_susie(
     max_L=None,  # L="auto": cap on the greedy search (default min(20, n_features))
     tol_L=1.0,  # L="auto": stop when an added effect's ser_log_bf < tol_L (nats)
     stride=1,  # L="auto": effects added per round (>1 brackets coarsely, still exact)
+    covariate_blocks=(),  # CovariateBlocks: extra designs Z_b in eta, each its own
+    # Gaussian factor q(alpha_b) = N(m_b, V_b) and prior (gibss.covariate_blocks)
 ):
     """One-call two-group enrichment SuSiE. Returns the fitted GIBSSState:
     `state.single_effects[l].alpha` are the PIPs, `state.family_state.f0/f1` the
@@ -736,10 +769,18 @@ def fit_twogroup_susie(
     center=True pre-centers the columns (decoupling the shared intercept from the
     features); dense X is centered eagerly, BCOO X implicitly via the chebyshev row
     background. It is the two-group's only intercept-decoupling route, since the
-    profiled intercept is degenerate here."""
+    profiled intercept is degenerate here.
+
+    `covariate_blocks` adds gene-level covariates (e.g. gene length, expression level)
+    to eta, each block Z_b a dense (n, k) design with its own Gaussian factor and prior,
+    fit by Gaussian VI on the collapsed ELBO once per sweep under the fit's offset law
+    (spectral kernel only, the default response). Do not include a constant column."""
     greedy = L == "auto"
     L_alloc = (min(20, X.shape[1]) if max_L is None else int(max_L)) if greedy else int(L)
     data = prep_data(X, bhat=bhat, se=se, center=center)
+    if covariate_blocks:
+        family_state_kwargs = {**(family_state_kwargs or {}),
+                               "covariate_blocks": tuple(covariate_blocks)}
     state = initialize_state(
         data, L=L_alloc, f0=f0, f1=f1, response=response,
         family_state_kwargs=family_state_kwargs, prior_variance=prior_variance,
@@ -765,6 +806,7 @@ def default_schedule() -> Schedule:
             add_message_index_step,
         ),
         after_sweep=(
+            update_covariate_blocks_step,
             update_intercept_step,
             update_mixture_step,
         ),

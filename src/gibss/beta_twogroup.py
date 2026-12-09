@@ -211,8 +211,7 @@ def _offset_rule(data, state):
     (`twogroup.offset_rule`) without the intercept's own spread, which the objective adds
     for q(b0) (`twogroup.law_plus`; the CF grid leaves room for it)."""
     fs = state.family_state
-    rest = jnp.asarray(fs.glm_offset + jnp.asarray(state.total_message.mean), dtype=float)
-    rest = jnp.broadcast_to(rest, (data.bhat.shape[0],))
+    rest = twogroup.psi_rest(state)  # effects + glm_offset + covariate blocks
     law = twogroup.offset_rule(state, include_intercept_var=False, data=data,
                                reach_var=float(fs.intercept_prior_variance))
     return rest, law
@@ -301,9 +300,10 @@ def update_nuisance_step(data, state):
 
 def default_schedule() -> Schedule:
     """twogroup's schedule with the intercept and mixture M-steps replaced by the
-    joint direct maximization (after the effects, as in twogroup)."""
+    joint direct maximization (after the effects and the covariate blocks, as in
+    twogroup)."""
     s = twogroup.default_schedule()
-    return replace(s, after_sweep=(update_nuisance_step,))
+    return replace(s, after_sweep=(twogroup.update_covariate_blocks_step, update_nuisance_step))
 
 
 def prep_data(X, p, *, center=True, clip=1e-300):
@@ -337,6 +337,8 @@ def fit_beta_twogroup_susie(
     tol_L=1.0,
     stride=1,
     family_state_kwargs=None,
+    covariate_blocks=(),  # CovariateBlocks: gene-level covariates in eta, each its own
+    # Gaussian factor and prior (as in twogroup.fit_twogroup_susie)
 ):
     """One-call Beta two-group enrichment SuSiE from p-values.
 
@@ -365,6 +367,9 @@ def fit_beta_twogroup_susie(
     greedy = L == "auto"
     L_alloc = (min(20, X.shape[1]) if max_L is None else int(max_L)) if greedy else int(L)
     data = prep_data(X, p, center=center)
+    if covariate_blocks:
+        family_state_kwargs = {**(family_state_kwargs or {}),
+                               "covariate_blocks": tuple(covariate_blocks)}
     state = twogroup.initialize_state(
         data, L=L_alloc, f0=Uniform(), f1=f1,
         response=response, family_state_kwargs=family_state_kwargs,

@@ -166,8 +166,7 @@ def _inner_em(ctx, theta, eta, law, llr0, max_iter, tol):
 
 def _profile_baseline(data, state):
     fs = state.family_state
-    eta = fs.intercept_value + fs.glm_offset + jnp.asarray(state.total_message.mean)
-    eta = jnp.broadcast_to(jnp.asarray(eta, dtype=float), (data.grouped.bin_of.shape[0],))
+    eta = fs.intercept_value + twogroup.psi_rest(state)
     law = twogroup.offset_rule(state, data=data)
     llr, base, _, _ = _inner_em(data.grouped, fs.theta, eta, law,
                                 jnp.asarray(fs.llr), fs.inner_max_iter, fs.inner_tol)
@@ -203,7 +202,7 @@ def initialize_state(data, L=1, theta=1.0, pi=0.1, response=None,
     state = GIBSSState(
         single_effects=[_empty_effect(p, prior_variance) for _ in range(L)],
         total_message=Message(jnp.zeros(n), jnp.zeros(n)),
-        family_state=LehmannFamilyState(**kw),
+        family_state=glm._init_covariate_blocks(LehmannFamilyState(**kw), n),
     )
     return update_baseline_step(data, state)
 
@@ -213,7 +212,7 @@ def log_likelihood(data, state):
     fitted baseline: sum_i log[(1 - pi_i) f0_i + pi_i f1_i] in the grouped-PH row
     densities (an evaluation diagnostic, not the evidence)."""
     fs = state.family_state
-    eta = fs.intercept_value + fs.glm_offset + jnp.asarray(state.total_message.mean)
+    eta = fs.intercept_value + twogroup.psi_rest(state)
     base = Baseline(*(jnp.asarray(a) for a in fs.baseline))
     return float(lehmann_log_likelihood(data.grouped, base, fs.theta, eta))
 
@@ -227,7 +226,7 @@ def default_schedule() -> Schedule:
             twogroup.update_effect_index_step,  # the prior variance included
             add_message_index_step,
         ),
-        after_sweep=(update_baseline_step,),
+        after_sweep=(twogroup.update_covariate_blocks_step, update_baseline_step),
         check_convergence=check_alpha_skl_convergence_step,
         after_fit=(to_numpy_state_step,),
     )
@@ -253,6 +252,8 @@ def fit_lehmann_twogroup_susie(
     tol_L=1.0,
     stride=1,
     family_state_kwargs=None,
+    covariate_blocks=(),  # CovariateBlocks: gene-level covariates in eta, each its own
+    # Gaussian factor and prior (as in twogroup.fit_twogroup_susie)
 ):
     """One-call Lehmann two-group enrichment SuSiE from a ranking.
 
@@ -274,6 +275,8 @@ def fit_lehmann_twogroup_susie(
                      center=center)
     kw = {"estimate_prior_variance": bool(estimate_prior_variance),
           **({} if family_state_kwargs is None else dict(family_state_kwargs))}
+    if covariate_blocks:
+        kw["covariate_blocks"] = tuple(covariate_blocks)
     state = initialize_state(data, L=L_alloc, theta=theta, pi=pi, response=response,
                              family_state_kwargs=kw, prior_variance=prior_variance)
     if greedy:
