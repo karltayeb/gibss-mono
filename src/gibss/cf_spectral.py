@@ -1371,6 +1371,59 @@ def _cheb_within(err, s, tol):
 
 
 @partial(jax.jit, static_argnames=("base", "ref"))
+def row_terms(ref, aux, eta, v, base=Bernoulli()):
+    """Per-row `(E ll, E grad, E curvature)` (each (n,)) at linear predictor
+    `eta_i + u_i + o_i`, with `u_i ~ N(0, v_i)` a Gaussian factor's own spread and `o_i`
+    the zero-mean offset whose CF is `aux.phi` (any law: point, Gaussian, the effects'
+    mixture). One Fourier identity for every Gaussian factor outside the single effects
+    (intercept, covariates, covariate blocks): the factor's spread multiplies the CF by
+    `exp(-t^2 v_i / 2)`, and the eta-derivatives multiply the integrand by `i t`.
+
+    Against the reference's closed form at rest, as in `spectral_null_loglik`: the point
+    mass at eta under the logistic cumulant (null and plug-in references; the value's
+    t = 0 limit is `-V/2`, the derivatives' is 0) or `N(eta, V)` under the probit mixture
+    (gaussian reference; no limit term)."""
+    eta = jnp.asarray(eta)
+    n = aux.phi.shape[0]
+    y, s = _unpack(base, aux.y, n)
+    t2 = aux.tau[None, :] ** 2
+    Vt = aux.V + v
+    Phi = aux.phi * jnp.exp(-0.5 * v[:, None] * t2)
+    phase = jnp.exp(1j * aux.tau[None, :] * eta[:, None])
+    cv, c1, c2 = _weights(aux.tau, aux.wq, aux.psi)
+    if ref.logistic:
+        sig = jax.nn.sigmoid(eta)
+        A0, A1, A2 = jax.nn.softplus(eta), sig, sig * (1.0 - sig)
+        R = (Phi - 1.0) * phase
+        lim0 = -0.5 * Vt
+    else:
+        zero = jnp.zeros_like(eta)
+        G = _gauss_channels(ref.order, eta, Vt, 1.0 + zero, zero, zero, 1.0 + zero)
+        A0, A1, A2 = G[0], G[1], G[3]
+        R = (Phi - jnp.exp(-0.5 * Vt[:, None] * t2)) * phase
+        lim0 = 0.0
+    EA = A0 - (jnp.real(R) @ cv + aux.wq[0] * lim0) / jnp.pi
+    EA1 = A1 - (-jnp.imag(R) @ c1) / jnp.pi
+    EA2 = A2 - (-jnp.real(R) @ c2) / jnp.pi
+    return y * eta - s * EA, y - s * EA1, s * EA2
+
+
+def row_terms_error(ref, aux, eta, v, base=Bernoulli()):
+    """Estimated aliasing of `row_terms` on this rung (3, n), from the two rungs below:
+    `d1 min(1, d1 / d2)`, as `_grid_error` estimates the effect kernel's."""
+    def coarse(a):
+        return SpectralAux(a.y, a.phi[:, ::2], a.V, a.tau[::2], 2.0 * a.wq[::2], a.psi[::2])
+
+    a1 = coarse(aux)
+    a2 = coarse(a1)
+    T0 = jnp.stack(row_terms(ref, aux, eta, v, base))
+    T1 = jnp.stack(row_terms(ref, a1, eta, v, base))
+    T2 = jnp.stack(row_terms(ref, a2, eta, v, base))
+    d1, d2 = jnp.abs(T0 - T1), jnp.abs(T1 - T2)
+    ratio = jnp.where(d2 > 0.0, jnp.minimum(d1 / jnp.where(d2 > 0.0, d2, 1.0), 1.0), 1.0)
+    return d1 * ratio
+
+
 def spectral_null_loglik(aux, offset, base=Bernoulli(), ref=Reference()):
     """`sum_i [y_i eta_i - s_i E A(eta_i + o'_i)]` at b = 0 (the null the kernel's log BF
     is measured against), by the Fourier identity against a closed-form reference at

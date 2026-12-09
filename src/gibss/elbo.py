@@ -125,6 +125,9 @@ def _predictor_mean(data, state):
     ri_mean = getattr(fs, "random_intercept_mean", None)
     if getattr(fs, "random_intercept", False) and ri_mean is not None:
         eta = eta + jnp.asarray(ri_mean)  # per-row random intercept mean m_i
+    from .glm import _blocks_sum  # circular-import guard
+
+    eta = eta + _blocks_sum(fs, "eta", None)  # covariate blocks' Z_b m_b
     return eta
 
 
@@ -256,6 +259,12 @@ def compute_elbo(
     _ri_var = getattr(fs, "random_intercept_var", None)
     ri_var = jnp.asarray(_ri_var) if (ri_on and _ri_var is not None) else 0.0
     ri_kl = float(getattr(fs, "random_intercept_kl", 0.0)) if ri_on else 0.0
+    # covariate blocks: per-row Gaussian offsets like the random intercept (mean in eta,
+    # spread folded into the table, KL subtracted)
+    from .glm import _blocks_sum  # circular-import guard
+
+    ri_var = ri_var + _blocks_sum(fs, "row_var", None)
+    ri_kl = ri_kl + sum(float(b.kl) for b in getattr(fs, "covariate_blocks", ()))
     offset_var = intercept_var + ri_var  # homogeneous zero-mean Gaussians folded into the table
 
     is_q1 = effects[0].b_nodes is not None
@@ -353,6 +362,12 @@ def _q2_gaussian_pieces(data, state, *, score_intercept=None):
     _ri_var = getattr(fs, "random_intercept_var", None)
     ri_var = jnp.asarray(_ri_var) if (ri_on and _ri_var is not None) else 0.0
     ri_kl = float(getattr(fs, "random_intercept_kl", 0.0)) if ri_on else 0.0
+    # covariate blocks: per-row Gaussian offsets like the random intercept (mean in eta,
+    # spread folded into the table, KL subtracted)
+    from .glm import _blocks_sum  # circular-import guard
+
+    ri_var = ri_var + _blocks_sum(fs, "row_var", None)
+    ri_kl = ri_kl + sum(float(b.kl) for b in getattr(fs, "covariate_blocks", ()))
     kl = float(sum(float(e.kl) for e in effects))
     return base, eta, intercept_var, intercept_kl, ri_var, ri_kl, kl, effects
 
