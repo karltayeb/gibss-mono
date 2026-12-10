@@ -77,7 +77,13 @@ from .cox import (
     prepare_sparse_cox_dynamic_context,
     prepare_sparse_cox_static_context,
 )
-from .engine import Schedule, fit_ibss, fit_ibss_greedy, replace_effect_in_gibss_state
+from .engine import (
+    Schedule,
+    fit_ibss,
+    fit_ibss_greedy,
+    replace_effect_in_gibss_state,
+    apply_warm_start,
+)
 from .grouped_ph import (
     CENSORED,
     INTERVAL,
@@ -311,26 +317,43 @@ def update_effect_index_step(data, l, state):
             "intercept='shared' here."
         )
     offset = glm._effect_offset(fs, state)
-    mu, _, _, _, _ = glm._fit_effect_raw(
-        data, fs, glm._aux(data, state), offset, effect.prior_variance,
-        fs.quadrature_order,
-    )
-    # PL read-out, polished to the per-feature PL MAP; the PL offset is the LOO
-    # predictor WITHOUT the Breslow glm_offset (the PL has no baseline).
-    ipv = 1.0 / effect.prior_variance
+    aux = glm._aux(data, state)
+    # the PL offset is the LOO predictor WITHOUT the Breslow glm_offset (the PL has no
+    # baseline): the other effects, the covariate factor and the blocks
     rest = (jnp.asarray(state.total_message.mean) + glm._nuisance_mean(fs)
-            + glm._ri_mean(fs))  # the other effects, the covariate factor and the blocks
+            + glm._ri_mean(fs))
     rest = jnp.broadcast_to(rest, (jnp.asarray(state.total_message.mean).shape[0],))
-    mu, dll, prec_pl, pl_null = _pl_fit(data, rest, mu, effect.prior_variance)
-    v_pl = 1.0 / prec_pl
-    log_bf = dll - 0.5 * mu**2 * ipv - 0.5 * jnp.log(effect.prior_variance * prec_pl)
-    ckl = dll - 0.5 * (prec_pl - ipv) * v_pl - log_bf  # Laplace-consistent E_q[dll]
-    # pl_null (PL at beta=0, per-SER) is the reference for log_bf, so the stored
-    # feature_log_marginal is the absolute partial-likelihood marginal.
-    new_effect = build_ser_state(
-        mu, v_pl, log_bf, ckl, effect.prior_variance, null_log_marginal=pl_null
-    )
-    return replace_effect_in_gibss_state(state, l, new_effect)
+
+    def solve(pv):
+        mu, _, _, _, _ = glm._fit_effect_raw(data, fs, aux, offset, pv, fs.quadrature_order)
+        # PL read-out, polished to the per-feature PL MAP
+        mu, dll, prec_pl, pl_null = _pl_fit(data, rest, mu, pv)
+        v_pl = 1.0 / prec_pl
+        log_bf = dll - 0.5 * mu**2 / pv - 0.5 * jnp.log(pv * prec_pl)
+        ckl = dll - 0.5 * (prec_pl - 1.0 / pv) * v_pl - log_bf  # Laplace-consistent E_q[dll]
+        S = jnp.sum(jax.nn.softmax(log_bf) * (mu * mu + v_pl))
+        return (mu, v_pl, log_bf, ckl, pl_null), log_bf, S
+
+    def build(pv, out):
+        mu, v_pl, log_bf, ckl, pl_null = out
+        # pl_null (PL at beta=0, per-SER) is the reference for log_bf, so the stored
+        # feature_log_marginal is the absolute partial-likelihood marginal.
+        return build_ser_state(mu, v_pl, log_bf, ckl, pv, null_log_marginal=pl_null)
+
+    if fs.estimate_prior_variance and glm._pv_method(fs) == "profile":
+        spec = glm.profile_spec(fs)
+        pv, out = glm.profile_prior_variance(solve, effect.prior_variance, spec["lo"],
+                                             spec["hi"], spec["scale"])
+        if out is None:  # switched off: q(b) = delta_0, scored against the PL null
+            z = jnp.zeros(data.X.shape[1])
+            pl_null = solve(spec["lo"])[0][4]
+            new_effect = build_ser_state(z, z, z, z, 0.0, null_log_marginal=pl_null)
+        else:
+            new_effect = build(pv, out)
+        return replace_effect_in_gibss_state(state, l, new_effect)
+    new_effect = build(effect.prior_variance, solve(effect.prior_variance)[0])
+    state = replace_effect_in_gibss_state(state, l, new_effect)
+    return update_prior_variance_index_step(data, l, state)
 
 
 def _check_no_intercept_direction(Z, what):
@@ -402,7 +425,7 @@ def default_schedule(baseline: str = "profiled") -> Schedule:
         return replace(s, before_fit=(set_null_baseline_step,) + s.before_fit)
     effect_update = tuple(
         x for step in s.effect_update
-        for x in ((update_effect_index_step, update_prior_variance_index_step)
+        for x in ((update_effect_index_step,)  # its own sigma^2 step, EM or profiled
                   if step is glm.update_effect_index_step else (step,))
     ) if baseline == "profiled" else s.effect_update
     return replace(
@@ -541,6 +564,8 @@ def fit_cox_susie(
     estimate_prior_variance=True,
     prior_variance_scale=None,  # half-normal(sigma; s) hyperprior on the prior sd (damps runaway, keeps ARD)
     max_prior_variance=None,  # hard ceiling on the estimated prior variance (None = no cap)
+    prior_variance_method=None,  # "profile" | "em"; None = "em" (method="poisson" only)
+    initial_state=None,  # warm start: seed q from a prior fit (see fit_glm_susie)
     max_iter=100,
     tol=1e-4,
     max_L=None,  # L="auto": cap on the greedy search (default min(20, n_features))
@@ -595,6 +620,13 @@ def fit_cox_susie(
     fs_kwargs = dict(estimate_prior_variance=bool(estimate_prior_variance),
                      prior_variance_scale=prior_variance_scale,
                      max_prior_variance=max_prior_variance, skl_tolerance=tol)
+    if prior_variance_method not in (None, "em", "profile"):
+        raise ValueError(f"prior_variance_method must be 'profile' or 'em'; got "
+                         f"{prior_variance_method!r}.")
+    if prior_variance_method is not None:
+        if method != "poisson":
+            raise ValueError("prior_variance_method applies to method='poisson'.")
+        fs_kwargs["prior_variance_method"] = prior_variance_method
     rank_input = ranking is not None or bins is not None
     if rank_input and (y is not None or event_time is not None or event_type is not None):
         raise ValueError("Pass a survival response or a ranking, not both.")
@@ -619,12 +651,18 @@ def fit_cox_susie(
                 raise NotImplementedError("offset integration with interval rows")
             if covariates is not None or covariate_blocks:
                 raise NotImplementedError("covariates / covariate_blocks with interval rows")
+            if prior_variance_method == "profile":
+                raise NotImplementedError("prior_variance_method='profile' with interval rows")
             data = prep_rank_data(X, bins=_rank_bins(ranking, bins, top_k),
                                   direction=direction, ties=ties, center=center)
             state = initialize_grouped_state(
                 data, L=L_alloc, family_state_kwargs=fs_kwargs, prior_variance=prior_variance
             )
             sched = schedule if schedule is not None else grouped_schedule()
+            state = apply_warm_start(
+                state, initial_state, data, greedy=greedy,
+                fixed_prior_variance=None if estimate_prior_variance else prior_variance,
+            )
             if greedy:
                 return fit_ibss_greedy(data, state, sched, tol_L=tol_L, stride=stride,
                                        max_L=L_alloc, max_iter=max_iter)
@@ -676,6 +714,10 @@ def fit_cox_susie(
     else:
         raise ValueError(f"unknown method {method!r}; use 'poisson' or 'partial'")
 
+    state = apply_warm_start(
+        state, initial_state, data, greedy=greedy,
+        fixed_prior_variance=None if estimate_prior_variance else prior_variance,
+    )
     if greedy:
         return fit_ibss_greedy(data, state, sched, tol_L=tol_L, stride=stride, max_L=L_alloc, max_iter=max_iter)
     return fit_ibss(data, state, sched, max_iter=max_iter)

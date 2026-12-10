@@ -50,7 +50,7 @@ import jax.numpy as jnp
 import numpy as np
 
 from . import twogroup
-from .engine import Schedule, fit_ibss, fit_ibss_greedy
+from .engine import Schedule, fit_ibss, fit_ibss_greedy, apply_warm_start
 
 __all__ = [
     "BetaMixture",
@@ -339,6 +339,7 @@ def fit_beta_twogroup_susie(
     family_state_kwargs=None,
     covariate_blocks=(),  # CovariateBlocks: gene-level covariates in eta, each its own
     # Gaussian factor and prior (as in twogroup.fit_twogroup_susie)
+    initial_state=None,  # warm start: seed q from a prior fit (see glm.fit_glm_susie)
 ):
     """One-call Beta two-group enrichment SuSiE from p-values.
 
@@ -377,6 +378,9 @@ def fit_beta_twogroup_susie(
     )
     # finish the covariate-free warm start (twogroup's 20 EM steps stop on the ridge)
     state = update_nuisance_step(data, state)
+    fixed = (family_state_kwargs or {}).get("estimate_prior_variance", True) is False
+    state = apply_warm_start(state, initial_state, data, greedy=greedy,
+                             fixed_prior_variance=prior_variance if fixed else None)
     sched = default_schedule()
     if greedy:
         return fit_ibss_greedy(data, state, sched, tol_L=tol_L, stride=stride,

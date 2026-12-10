@@ -89,6 +89,7 @@ from .engine import (
     Message,
     Schedule,
     add_message_index_step,
+    apply_warm_start,
     fit_ibss,
     fit_ibss_greedy,
     replace_effect_in_gibss_state,
@@ -759,6 +760,7 @@ def fit_twogroup_susie(
     stride=1,  # L="auto": effects added per round (>1 brackets coarsely, still exact)
     covariate_blocks=(),  # CovariateBlocks: extra designs Z_b in eta, each its own
     # Gaussian factor q(alpha_b) = N(m_b, V_b) and prior (gibss.covariate_blocks)
+    initial_state=None,  # warm start: seed q from a prior fit (see glm.fit_glm_susie)
 ):
     """One-call two-group enrichment SuSiE. Returns the fitted GIBSSState:
     `state.single_effects[l].alpha` are the PIPs, `state.family_state.f0/f1` the
@@ -786,6 +788,9 @@ def fit_twogroup_susie(
         family_state_kwargs=family_state_kwargs, prior_variance=prior_variance,
         nullweight=nullweight,
     )
+    fixed = (family_state_kwargs or {}).get("estimate_prior_variance", True) is False
+    state = apply_warm_start(state, initial_state, data, greedy=greedy,
+                             fixed_prior_variance=prior_variance if fixed else None)
     if greedy:
         return fit_ibss_greedy(data, state, default_schedule(), tol_L=tol_L,
                                stride=stride, max_L=L_alloc, max_iter=max_iter)

@@ -9,7 +9,6 @@ from jax.experimental import sparse as jsparse
 
 from gibss import cox_poisson, glm
 from gibss.elbo import compute_elbo
-from gibss.linear import update_prior_variance_index_step
 from gibss.methods import fit_glm_susie
 
 jax.config.update("jax_enable_x64", True)
@@ -77,7 +76,7 @@ def test_profiled_chebyshev_fit_bcoo_matches_dense(law):
 def test_validation():
     X, y = _sim()
     with pytest.raises(ValueError, match="needs the spectral kernel"):
-        fit_glm_susie(X, y, method="cf_cavi", prior_variance_method="profile", L=2)
+        fit_glm_susie(X, y, method="cf_cavi", prior_variance_method="grid", L=2)
     with pytest.raises(ValueError, match="'profile', 'grid' or 'em'"):
         fit_glm_susie(X, y, method=METHOD, prior_variance_method="newton", L=2)
     with pytest.raises(ValueError, match="'point', 'gaussian' or 'mixture'"):
@@ -86,10 +85,18 @@ def test_validation():
         fit_glm_susie(X, y, method="cf_cavi", offset_law="mixture", L=2)
 
 
-def test_cox_poisson_schedules_keep_the_prior_variance_step():
-    # glm.update_effect_index_step owns the E[b^2] step now; the Cox-Poisson schedules
-    # swap that step for their own and must put the E[b^2] step back after it.
-    for sched in (cox_poisson.default_schedule(), cox_poisson.grouped_schedule()):
-        steps = sched.effect_update
-        assert update_prior_variance_index_step in steps
-        assert glm.update_effect_index_step not in steps
+@pytest.mark.parametrize("pv_method", ["em", "profile"])
+@pytest.mark.parametrize("ties", ["breslow", "exact"])  # "exact": interval rows, grouped
+def test_cox_poisson_fits_estimate_the_prior_variance(ties, pv_method):
+    """The Cox-Poisson schedules swap glm's effect step for their own, which must still
+    estimate sigma^2 (E[b^2] step, or the profile on the profiled-baseline schedule): one
+    sweep moves the signal effect's sigma^2 off its start."""
+    if ties == "exact" and pv_method == "profile":
+        pytest.skip("profile is refused with interval rows")
+    rng = np.random.default_rng(0)
+    X = rng.standard_normal((120, 6))
+    score = X[:, 2] + 0.5 * rng.standard_normal(120)
+    bins = np.digitize(-score, np.quantile(-score, [0.2, 0.4, 0.6, 0.8]))
+    st = cox_poisson.fit_cox_susie(X, bins=bins, ties=ties, L=1, max_iter=1,
+                                   prior_variance_method=pv_method)
+    assert abs(float(st.single_effects[0].prior_variance) - 1.0) > 1e-3

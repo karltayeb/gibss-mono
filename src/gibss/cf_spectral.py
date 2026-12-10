@@ -1550,10 +1550,10 @@ def ser_profile_value(elbo_rel, prior_variance, scale=None):
     return F if scale is None else F - prior_variance / scale**2
 
 
-@partial(jax.jit, static_argnames=("base", "ref", "n_coarse", "n_refine", "n_iter"))
+@partial(jax.jit, static_argnames=("base", "ref", "n_coarse", "n_refine", "n_iter", "n_golden"))
 def glm_spectral_ser_profiled(design, aux, offset, current, init, lo, hi, scale=None,
                               base=Bernoulli(), ref=Reference(), n_coarse=9, n_refine=8,
-                              xtol=1e-2, n_iter=100, tol=1e-8):
+                              xtol=1e-2, n_iter=100, tol=1e-8, n_golden=16):
     """`glm_spectral_ser` with the prior variance chosen in the same update:
     `sigma^2* = argmax F(sigma^2)` over `{0} U [lo, hi]` (`ser_profile_value`), each
     trial solving every feature's q at that sigma^2. This is the ELBO profiled over q
@@ -1601,24 +1601,27 @@ def glm_spectral_ser_profiled(design, aux, offset, current, init, lo, hi, scale=
     xc = jnp.clip(jnp.log(jnp.maximum(current, lo)), xlo, xhi)
 
     def scan(xs):
-        """Solve the trial points `xs` (batched); the best, and the bracket around it
-        where g changes sign (g > 0 left of the maximum, < 0 right of it; at an edge of
-        the range there may be none)."""
+        """Solve the trial points `xs` (batched); the best, the bracket around it where
+        g changes sign (g > 0 left of the maximum, < 0 right of it; at an edge of the
+        range there may be none), and the best one's neighbours with the interior flag
+        (the F bracket, for the golden fallback)."""
         sols, F, g = jax.vmap(solve)(xs)
         k = jnp.argmax(F)
         best = (F[k], xs[k]) + tuple(t[k] for t in sols)
         left = g[k] < 0.0
         i = jnp.where(left, jnp.maximum(k - 1, 0), k)
         j = jnp.where(left, k, jnp.minimum(k + 1, xs.shape[0] - 1))
-        return best, (xs[i], xs[j], g[i], g[j])
+        km, kp = jnp.maximum(k - 1, 0), jnp.minimum(k + 1, xs.shape[0] - 1)
+        triple = (xs[km], xs[k], xs[kp], (k > 0) & (k < xs.shape[0] - 1))
+        return best, (xs[i], xs[j], g[i], g[j]), triple
 
     # the local bracket first (most updates move sigma^2 little: three trials); the
     # full grid only when that does not bracket the maximum or loses to the boundary
     step = jnp.log(8.0)
-    best, br = scan(jnp.clip(xc + step * jnp.array([-1.0, 0.0, 1.0]), xlo, xhi))
+    best, br, tri = scan(jnp.clip(xc + step * jnp.array([-1.0, 0.0, 1.0]), xlo, xhi))
     local_ok = (br[2] > 0.0) & (br[3] < 0.0) & (best[0] > 0.0)
-    best, (xa, xb, ga, gb) = jax.lax.cond(
-        local_ok, lambda: (best, br),
+    best, (xa, xb, ga, gb), tri = jax.lax.cond(
+        local_ok, lambda: (best, br, tri),
         lambda: scan(jnp.sort(jnp.concatenate([jnp.linspace(xlo, xhi, n_coarse),
                                                jnp.reshape(xc, (1,))]))))
     bracketed = (ga > 0.0) & (gb < 0.0)
@@ -1642,6 +1645,27 @@ def glm_spectral_ser_profiled(design, aux, offset, current, init, lo, hi, scale=
                 jnp.where(pos, 1, -1), best)
 
     *_, best = jax.lax.while_loop(cond, body, (0, xa, xb, ga, gb, 0, best))
+
+    # F need not be unimodal (a negligible bump near 0, a dip, then the peak): when g
+    # does not bracket the best trial, golden section on F over its neighbours, which
+    # bracket a maximum (the middle one has the larger F)
+    def gcond(st):
+        it, a, c, b, _ = st
+        return (~bracketed) & tri[3] & (it < n_golden) & (b - a > xtol)
+
+    def gbody(st):
+        it, a, c, b, best = st
+        right = b - c > c - a
+        x = jnp.where(right, c + 0.381966 * (b - c), c - 0.381966 * (c - a))
+        sol, Fx, _ = solve(x, (best[2], best[3]))
+        up = Fx > best[0]  # best's x is c throughout: F(c) is the best F seen
+        cand = (Fx, x) + sol
+        best = jax.tree_util.tree_map(lambda n_, o: jnp.where(up, n_, o), cand, best)
+        a_new = jnp.where(up, jnp.where(right, c, a), jnp.where(right, a, x))
+        b_new = jnp.where(up, jnp.where(right, b, c), jnp.where(right, x, b))
+        return it + 1, a_new, jnp.where(up, x, c), b_new, best
+
+    *_, best = jax.lax.while_loop(gcond, gbody, (0, tri[0], tri[1], tri[2], best))
     Fb, xb_, m, v, er, kl = best
     on = Fb > 0.0
     err = _grid_error(ref, design, aux, pre, m, jnp.sqrt(v))

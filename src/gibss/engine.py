@@ -569,6 +569,22 @@ def warm_start_effects(cold_state, initial_state, data, *, fixed_prior_variance=
     )
 
 
+def apply_warm_start(state, initial_state, data, *, greedy, fixed_prior_variance=None):
+    """A front door's `initial_state=` option: `warm_start_effects` when a prior fit is
+    given (refused under greedy L='auto', whose search decides L itself), else
+    `state` unchanged."""
+    if initial_state is None:
+        return state
+    if greedy:
+        raise ValueError(
+            "initial_state (warm start) is not supported with L='auto' (greedy "
+            "forward-selection decides L itself, so a seeded q would fight the search). "
+            "Pass an explicit integer L to warm start."
+        )
+    return warm_start_effects(state, initial_state, data,
+                              fixed_prior_variance=fixed_prior_variance)
+
+
 def gaussian_skl(mu1, v1, mu2, v2):
     """Symmetrized KL between N(mu1, v1) and N(mu2, v2)."""
     eps = 1e-15

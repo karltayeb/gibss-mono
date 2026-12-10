@@ -50,6 +50,7 @@ from .cf_spectral import (
     glm_spectral_ser_grid,
     glm_spectral_ser_profiled,
     prior_variance_grid,
+    ser_profile_value,
     CharFnSpectral,
     glm_spectral_ser,
     ones_design,
@@ -173,9 +174,12 @@ class GLMFamilyState:
     # E[b^2] step after the update, which moves sigma^2 only part of the way and crawls
     # like 1/k toward a small or zero optimum. "grid" is "profile" on a fixed log grid
     # (`cf_spectral.glm_spectral_ser_grid`): a window of grid points around the current
-    # one, re-centred while the best sits on its edge. Every other kernel, and the spectral
-    # kernel's exact per-entry fallback, takes the E[b^2] step whatever this says.
-    prior_variance_method: str = "profile"
+    # one, re-centred while the best sits on its edge. On every other kernel "profile"
+    # runs the same search around the kernel's own solve (`profile_prior_variance`), one
+    # kernel call per trial; "grid" is spectral-only. None (the default) is "profile" on
+    # the spectral kernel and "em" elsewhere. The spectral kernel's exact per-entry
+    # fallback takes the E[b^2] step whatever this says.
+    prior_variance_method: str | None = None
     quadrature_order: int = 15
     # kernel: HOW b is integrated per column (orthogonal to `intercept`; the old
     # compound names profile/vi_profile/linear_profile were kernel x intercept pairs):
@@ -299,10 +303,21 @@ class GLMFamilyState:
     offset_sample_key: object = None
 
     def __post_init__(self):
-        if self.prior_variance_method not in ("profile", "grid", "em"):
+        if self.prior_variance_method not in (None, "profile", "grid", "em"):
             raise ValueError(
                 f"prior_variance_method must be 'profile', 'grid' or 'em'; got "
                 f"{self.prior_variance_method!r}."
+            )
+        smoother = getattr(self.response, "smoother", None)
+        if self.prior_variance_method == "grid" and not isinstance(smoother, CharFnSpectral):
+            raise ValueError(
+                "prior_variance_method='grid' needs the spectral kernel; use 'profile' or "
+                "'em' with the others."
+            )
+        if self.prior_variance_method == "profile" and isinstance(smoother, SampledOffset):
+            raise NotImplementedError(
+                "prior_variance_method='profile' with offset_integration='sampled': each "
+                "trial would draw fresh offsets, so the trials are not comparable. Use 'em'."
             )
         legacy = {"profile": "quad", "vi_profile": "vi", "linear_profile": "linear"}
         if self.kernel in legacy:
@@ -1063,9 +1078,13 @@ def _fit_effect(data, fs, aux, offset, prior_variance, order):
     # The kernel returns feature_log_bf relative to the b=0 null at `offset`; pair it
     # with that null's marginal so the state stores the absolute per-feature marginal
     # (comparable across kernels). alpha only needs the relative BF (shift-invariant).
-    mu, var, log_bf, coefficient_kl, nodes = _fit_effect_raw(
-        data, fs, aux, offset, prior_variance, order
-    )
+    raw = _fit_effect_raw(data, fs, aux, offset, prior_variance, order)
+    return _finish_effect(fs, aux, offset, prior_variance, raw)
+
+
+def _finish_effect(fs, aux, offset, prior_variance, raw):
+    """`_fit_effect` from the kernel's raw output (`_fit_effect_raw`)."""
+    mu, var, log_bf, coefficient_kl, nodes = raw
     null = _null_log_marginal(fs, aux, offset)
     if _row_param_retuned(fs):
         # `null` is the kernel's own baseline: the b=0 value under the row parameter tuned
@@ -2422,17 +2441,112 @@ def _pv_grid(lo, hi):
     return prior_variance_grid(lo, hi)
 
 
+def _pv_method(fs):
+    """The fit's prior-variance method, the None default resolved per kernel."""
+    if fs.prior_variance_method is not None:
+        return fs.prior_variance_method
+    return "profile" if isinstance(getattr(fs.response, "smoother", None),
+                                   CharFnSpectral) else "em"
+
+
 def profile_spec(fs):
     """The `profile` argument of `_fit_effect_spectral` for this fit: the search range
     (or the fixed grid) and the half-normal scale when the fit profiles its prior
     variances, else None."""
-    method = fs.prior_variance_method
+    method = _pv_method(fs)
     if not (fs.estimate_prior_variance and method in ("profile", "grid")):
         return None
     hi = PROFILE_PV_HI if fs.max_prior_variance is None else float(fs.max_prior_variance)
     if method == "grid":
         return dict(grid=_pv_grid(GRID_PV_LO, hi), scale=fs.prior_variance_scale)
     return dict(lo=PROFILE_PV_LO, hi=hi, scale=fs.prior_variance_scale)
+
+
+def profile_prior_variance(solve, current, lo, hi, scale=None, n_coarse=9, n_refine=8,
+                           xtol=1e-2, n_golden=16):
+    """`sigma^2* = argmax F(sigma^2)` over `{0} U [lo, hi]` for a kernel that solves one
+    sigma^2 at a time: the search of `cf_spectral.glm_spectral_ser_profiled`, run in
+    Python around `solve(pv) -> (out, elbo_rel, S)`, `elbo_rel` the per-feature ELBO (or
+    log BF) against b = 0 at the solved q and `S = sum_j alpha_j (m_j^2 + v_j)`.
+
+    F is `ser_profile_value` (the SER's evidence, minus the half-normal penalty under
+    `scale`); its envelope derivative in x = log sigma^2 is g = (S - sigma^2) / (2
+    sigma^2) (minus sigma^2 / scale^2), zero at the E[b^2] fixed point. Three trials at
+    current / 8, current, 8 current; a log grid of `n_coarse` points on [lo, hi] when
+    they do not bracket a maximum above the boundary; then up to `n_refine` Illinois
+    steps on g to an `xtol`-wide bracket. F need not be unimodal (a tiny bump near 0, a
+    dip, then the main peak): when the best trial's neighbours do not bracket a sign
+    change of g, golden section on F over those neighbours finds the peak (the best
+    trial has the larger F, so the triple brackets a maximum). The best F seen wins, so
+    the result is never worse than the solve at `current`. Returns `(sigma^2, out)`, or `(0.0, None)` when
+    no trial beats the boundary F(0) = 0 (the effect switched off)."""
+    def trial(x):
+        pv = math.exp(x)
+        out, er, S = solve(pv)
+        F = float(ser_profile_value(jnp.asarray(er), pv, scale))
+        g = 0.5 * (float(S) - pv) / pv - (0.0 if scale is None else pv / scale**2)
+        return F, g, out
+
+    xlo, xhi = math.log(lo), math.log(hi)
+    xc = min(max(math.log(max(float(current), lo)), xlo), xhi)
+    seen = {}
+
+    def scan(xs):
+        """Solve the trials `xs`; the bracket around the best one where g changes sign,
+        and the best one's neighbours (the F bracket)."""
+        xs = sorted(set(xs))
+        for x in xs:
+            if x not in seen:
+                seen[x] = trial(x)
+        k = max(range(len(xs)), key=lambda i: seen[xs[i]][0])
+        left = seen[xs[k]][1] < 0.0
+        i, j = (max(k - 1, 0), k) if left else (k, min(k + 1, len(xs) - 1))
+        triple = (xs[k - 1], xs[k], xs[k + 1]) if 0 < k < len(xs) - 1 else None
+        return xs[i], xs[j], triple
+
+    step = math.log(8.0)
+    xa, xb, triple = scan([min(max(xc + d, xlo), xhi) for d in (-step, 0.0, step)])
+    best = max(seen, key=lambda x: seen[x][0])
+    if not (seen[xa][1] > 0.0 > seen[xb][1] and seen[best][0] > 0.0):
+        grid = [xlo + (xhi - xlo) * k / (n_coarse - 1) for k in range(n_coarse)]
+        xa, xb, triple = scan(grid + [xc])
+    ga, gb = seen[xa][1], seen[xb][1]
+    if not ga > 0.0 > gb and triple is not None:
+        a, c, b = triple  # golden section on F: F(c) >= F(a), F(b)
+        for _ in range(n_golden):
+            if b - a <= xtol:
+                break
+            x = c + 0.381966 * (b - c) if b - c > c - a else c - 0.381966 * (c - a)
+            seen[x] = trial(x)
+            if seen[x][0] > seen[c][0]:
+                a, b = (c, b) if x > c else (a, c)
+                c = x
+            else:
+                a, b = (a, x) if x > c else (x, b)
+    elif ga > 0.0 > gb:
+        side = 0
+        for _ in range(n_refine):
+            if xb - xa <= xtol:
+                break
+            x = (xa * gb - xb * ga) / (gb - ga)  # regula falsi on g
+            x = min(max(x, xa + 0.05 * (xb - xa)), xb - 0.05 * (xb - xa))
+            seen[x] = trial(x)
+            gx = seen[x][1]
+            if gx > 0.0:  # Illinois: halve the stale end's g when the same end stays
+                xa, ga, gb, side = x, gx, (0.5 * gb if side == 1 else gb), 1
+            else:
+                xb, gb, ga, side = x, gx, (0.5 * ga if side == -1 else ga), -1
+    best = max(seen, key=lambda x: seen[x][0])
+    if seen[best][0] <= 0.0:
+        return 0.0, None
+    return math.exp(best), seen[best][2]
+
+
+def _off_effect(fs, aux, offset, p):
+    """The effect switched off by a profiled sigma^2 = 0: q(b) = delta_0, F = 0."""
+    z = jnp.zeros(p)
+    return build_ser_state(z, z, z, z, 0.0,
+                           null_log_marginal=_null_log_marginal(fs, aux, offset))
 
 
 def update_effect_index_step(data, l, state):
@@ -2477,6 +2591,21 @@ def _update_effect(data, l, state):
         aux = _selfnorm_effect_aux(data, state, l)
     else:
         aux = _aux(data, state, exclude_effect=l)
+    if fs.estimate_prior_variance and _pv_method(fs) == "profile":
+        # sigma^2 profiled around the kernel's own solve; the LOO aux and offset do not
+        # depend on this effect's sigma^2, so one build serves every trial
+        def solve(pv):
+            raw = _fit_effect_raw(data, fs, aux, offset, pv, fs.quadrature_order)
+            mu, var, log_bf = raw[0], raw[1], raw[2]
+            alpha = jax.nn.softmax(log_bf)
+            return raw, log_bf, jnp.sum(alpha * (mu * mu + var))
+
+        spec = profile_spec(fs)
+        pv, raw = profile_prior_variance(solve, effect.prior_variance, spec["lo"],
+                                         spec["hi"], spec["scale"])
+        new_effect = (_off_effect(fs, aux, offset, data.X.shape[1]) if raw is None
+                      else _finish_effect(fs, aux, offset, pv, raw))
+        return replace_effect_in_gibss_state(state, l, new_effect), True
     new_effect = _fit_effect(
         data, fs, aux, offset, effect.prior_variance, fs.quadrature_order
     )

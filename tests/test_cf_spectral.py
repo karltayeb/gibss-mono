@@ -52,6 +52,7 @@ from gibss.cf_spectral import (
     spectral_null_loglik,
     two_level_design,
 )
+from gibss import glm
 from gibss.methods import fit_glm_susie
 from gibss.response import (
     _PROBIT_MIXTURES,
@@ -1024,6 +1025,16 @@ def test_profiled_prior_variance_is_the_profile_maximum(layout):
         if pv * r <= 1e3:
             assert F(pv * r) <= F0 + 1e-9
         assert F(pv / r) <= F0 + 1e-9
+
+    # the Python twin (`glm.profile_prior_variance`, tested directly on a two-peaked F)
+    # runs the same search: around the same solve it lands on the same sigma^2
+    def solve(x):
+        mm, vv, ee = glm_spectral_ser(*args, x, P["base"], ref)[:3]
+        a = jax.nn.softmax(ee)
+        return None, ee, float(jnp.sum(a * (mm * mm + vv)))
+
+    twin, _ = glm.profile_prior_variance(solve, 1.0, 1e-8, 1e3)
+    assert abs(np.log(twin / pv)) < 2e-2
 
 
 def test_profiled_prior_variance_switches_off_a_null_effect():

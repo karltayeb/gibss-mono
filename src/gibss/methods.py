@@ -22,7 +22,7 @@ import warnings
 from . import glm
 from .cf_offset import CharFnGaussRef, CharFnOffset, CharFnSelfNorm
 from .cf_spectral import CharFnSpectral
-from .engine import fit_ibss, fit_ibss_greedy, warm_start_effects
+from .engine import apply_warm_start, fit_ibss, fit_ibss_greedy
 from .linear import is_bcoo
 from .negbin import estimate_null_dispersion
 from .poisson_offset import PoissonLogNormalOffset, PoissonSelfNormOffset
@@ -784,11 +784,11 @@ def fit_glm_susie(
             "prior_variance_method must be 'profile', 'grid' or 'em'; got "
             f"{prior_variance_method!r}."
         )
-    if prior_variance_method in ("profile", "grid") and not spectral:
+    if prior_variance_method == "grid" and not spectral:
         raise ValueError(
-            f"prior_variance_method={prior_variance_method!r} needs the spectral kernel "
+            "prior_variance_method='grid' needs the spectral kernel "
             "(offset_integration='cf_spectral', e.g. method='cf_cavi_spectral'); the other "
-            "kernels estimate the prior variance by the E[b^2] step ('em')."
+            "kernels take 'profile' (one kernel solve per trial sigma^2) or 'em'."
         )
     base = response.base if isinstance(response, Smoothed) else response
     if isinstance(base, NegativeBinomial):
@@ -892,17 +892,10 @@ def fit_glm_susie(
             "offset_sample_seed": int(seed),
         },
     )
-    if initial_state is not None:
-        if greedy:
-            raise ValueError(
-                "initial_state (warm start) is not supported with L='auto' (greedy "
-                "forward-selection decides L itself, so a seeded q would fight the "
-                "search). Pass an explicit integer L to warm start."
-            )
-        state = warm_start_effects(
-            state, initial_state, data,
-            fixed_prior_variance=None if estimate_prior_variance else prior_variance,
-        )
+    state = apply_warm_start(
+        state, initial_state, data, greedy=greedy,
+        fixed_prior_variance=None if estimate_prior_variance else prior_variance,
+    )
 
     sched = schedule if schedule is not None else glm.default_schedule()
     if freeze_prior_variance is not None:

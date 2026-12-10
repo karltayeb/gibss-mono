@@ -42,3 +42,7 @@ where = ["src"]
 
 [tool.setuptools.package-data]
 gseasusie = ["msigdb/*.gmt"]
+
+[tool.ruff.lint]
+# `l` is the SuSiE effect index everywhere (effect l of L), as in the papers
+ignore = ["E741"]
