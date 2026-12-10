@@ -266,16 +266,22 @@ class TwoLevelDesign(NamedTuple):
 def two_level_design(X, colmean=None):
     """The two-level split of a design, or None if some column takes three or more values.
 
-    BCOO: every stored entry must be 1 (set membership); `colmean` (p,) shifts the two
-    levels to `(-c, 1 - c)` (the implicit centering of the sparse path). Dense: each column
-    must take at most two distinct values (a 0/1 column, centered or not); `B` marks the
-    upper one."""
+    BCOO: every column must store a single nonzero value `v_j` (set membership, or a
+    membership scaled per column); `B` is the sparsity pattern with ones, and `colmean`
+    (p,) shifts the two levels to `(-c, v - c)` (the implicit centering of the sparse
+    path). An empty column takes `v_j = 1`. Dense: each column must take at most two
+    distinct values (a 0/1 column, centered or not); `B` marks the upper one."""
     if isinstance(X, jsparse.BCOO):
-        if not bool(jnp.all(X.data == 1.0)):
-            return None
         p = X.shape[1]
+        rows, cols = X.indices[:, 0], X.indices[:, 1]
+        hi = jax.ops.segment_max(X.data, cols, num_segments=p)
+        lo = jax.ops.segment_min(X.data, cols, num_segments=p)
+        if not bool(jnp.all((X.data == hi[cols]) & (X.data != 0.0))):
+            return None
+        v = jnp.where(lo == hi, hi, 1.0)  # empty columns: segment max/min give -inf/inf
         c = jnp.zeros(p) if colmean is None else jnp.asarray(colmean)
-        return TwoLevelDesign(X, -c, 1.0 - c, X.indices[:, 0], X.indices[:, 1])
+        B = jsparse.BCOO((jnp.ones_like(X.data), X.indices), shape=X.shape)
+        return TwoLevelDesign(B, -c, v - c, rows, cols)
     X = jnp.asarray(X)
     lo = jnp.min(X, axis=0)
     hi = jnp.max(X, axis=0)

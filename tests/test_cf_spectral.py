@@ -31,6 +31,7 @@ from gibss.cf_spectral import (
     ChebDesign,
     DenseDesign,
     LevelDesign,
+    TwoLevelDesign,
     Reference,
     SparseChebDesign,
     SparseDesign,
@@ -382,11 +383,26 @@ def test_two_level_design_detection():
     np.testing.assert_allclose(np.asarray(d.B), B * (B.std(0) > 0))
     assert d.rows.shape[0] == int((B * (B.std(0) > 0)).sum())
     assert two_level_design(jnp.asarray(rng.normal(size=(20, 5)))) is None
-    assert two_level_design(jsparse.BCOO.fromdense(jnp.asarray(2.0 * B))) is None
+    # a column-scaled BCOO (one stored value per column, any sign): B is the 0/1 pattern,
+    # the levels (-c_j, s_j - c_j)
+    scale = np.array([2.0, -0.5, 1.0, 3.0, 0.25])
+    c = (B * scale).mean(0)
+    ds = two_level_design(jsparse.BCOO.fromdense(jnp.asarray(B * scale)), jnp.asarray(c))
+    np.testing.assert_allclose(np.asarray(ds.B.todense()), B)
+    np.testing.assert_allclose(np.asarray(ds.lo), -c)
+    np.testing.assert_allclose(np.asarray(ds.hi), np.where(B.any(0), scale, 1.0) - c)
+    # two stored values in one column, or a stored zero: not a scaled membership
+    Bm = B.copy()
+    Bm[np.argmax(B[:, 0]), 0] = 2.0
+    assert two_level_design(jsparse.BCOO.fromdense(jnp.asarray(Bm))) is None
+    Bz = jsparse.BCOO.fromdense(jnp.asarray(B))
+    Bz = jsparse.BCOO((Bz.data.at[0].set(0.0), Bz.indices), shape=Bz.shape)
+    assert two_level_design(Bz) is None
     sm = CharFnSpectral()
     assert isinstance(sm.design(jnp.asarray(rng.normal(size=(20, 5)))), DenseDesign)
-    # a {0, 2} BCOO is not 0/1 membership but it IS two-valued: the level collapse takes it
-    assert isinstance(sm.design(jsparse.BCOO.fromdense(jnp.asarray(2.0 * B))), LevelDesign)
+    assert isinstance(sm.design(jsparse.BCOO.fromdense(jnp.asarray(2.0 * B))), TwoLevelDesign)
+    # three values in a column: the level collapse takes it
+    assert isinstance(sm.design(jsparse.BCOO.fromdense(jnp.asarray(Bm))), LevelDesign)
     # a continuous BCOO: the sparse per-entry design (no dense fill), baseline 0, or -c_j
     Xc = rng.normal(size=(20, 5)) * B
     ds = sm.design(jsparse.BCOO.fromdense(jnp.asarray(Xc)))
@@ -511,6 +527,30 @@ def test_sparse_continuous_fit_equals_dense():
     np.testing.assert_allclose(flm(sparse), flm(dense), atol=1e-6)
     np.testing.assert_allclose(np.asarray(sparse.pip), np.asarray(dense.pip), atol=1e-7)
     assert sparse.pip[3] > 0.9 and sparse.pip[7] > 0.9
+
+
+def test_scaled_membership_fit_equals_dense():
+    """A column-scaled 0/1 BCOO (`x_ij = s_j B_ij`) takes the two-level collapse and
+    reaches the dense fit of the same matrix (also two-level), sweep for sweep."""
+    rng = np.random.default_rng(14)
+    n, p = 250, 12
+    B = (rng.uniform(size=(n, p)) < 0.25).astype(float)
+    X = B * np.exp(rng.normal(size=p))  # e.g. 1/sqrt(set size) per column
+    beta = np.zeros(p)
+    beta[[3, 7]] = [1.5, -1.5] / X.max(0)[[3, 7]]
+    y = (rng.uniform(size=n) < 1 / (1 + np.exp(-(X @ beta - 0.5)))).astype(float)
+    Xs = jsparse.BCOO.fromdense(jnp.asarray(X))
+    assert isinstance(CharFnSpectral().design(Xs), TwoLevelDesign)
+    kw = {"L": 3, "max_iter": 3, "tol": 0.0, "method": "cf_cavi_spectral",
+          "prior_variance_method": "em"}
+    dense = fit_glm_susie(jnp.asarray(X), y, **kw)
+    sparse = fit_glm_susie(Xs, y, **kw)
+
+    def flm(st):
+        return np.stack([np.asarray(e.feature_log_marginal) for e in st.single_effects])
+
+    np.testing.assert_allclose(flm(sparse), flm(dense), atol=1e-6)
+    np.testing.assert_allclose(np.asarray(sparse.pip), np.asarray(dense.pip), atol=1e-7)
 
 
 @pytest.mark.parametrize("ref", REFS, ids=REF_IDS)
