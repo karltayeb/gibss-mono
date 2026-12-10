@@ -36,7 +36,7 @@ from .engine import (
     to_numpy_state_step,
 )
 from ._numerics import _gh_rule
-from .covariate_blocks import block_kl, block_prior_em
+from .covariate_blocks import block_kl, block_prior_em, profile_block_variance
 from .cf_offset import CharFnOffset, CharFnSelfNorm
 from .sampled_offset import (
     SampledOffset,
@@ -1957,14 +1957,25 @@ def _fit_covariate_block(data, state, b, y=None):
 
 
 def estimate_covariate_blocks_step(data, state, y=None):
-    """Update every covariate block in turn (each sees the others' current factors), then
-    EM-update the prior of the blocks that estimate it. Once per sweep (before_sweep). `y`
-    overrides the observation leaf (see `_fit_covariate_block`)."""
+    """Update every covariate block in turn (each sees the others' current factors), and
+    the prior of the blocks that estimate it: one EM step after the solve, or the
+    profile (`profile_block_variance`: the EM fixed point within this update, q re-solved
+    per trial). Once per sweep (before_sweep). `y` overrides the observation leaf (see
+    `_fit_covariate_block`)."""
     for i, b in enumerate(getattr(state.family_state, "covariate_blocks", ())):
-        m, V = _fit_covariate_block(data, state, b, y=y)
         tau = b.prior_variance
-        if b.estimate_prior_variance:
-            tau = block_prior_em(m, V, tau, b.max_prior_variance)
+        if b.estimate_prior_variance and b.prior_variance_method == "profile":
+            def solve(t, warm, b=b):
+                mean = b.mean if warm is None else warm[0]
+                return _fit_covariate_block(
+                    data, state, replace(b, prior_variance=t, mean=mean), y=y)
+
+            hi = 1e4 if b.max_prior_variance is None else float(b.max_prior_variance)
+            tau, m, V = profile_block_variance(solve, tau, b.k, hi=hi)
+        else:
+            m, V = _fit_covariate_block(data, state, b, y=y)
+            if b.estimate_prior_variance:
+                tau = block_prior_em(m, V, tau, b.max_prior_variance)
         Z = jnp.asarray(b.Z)
         nb = replace(
             b, mean=m, cov=V, eta=Z @ m, row_var=jnp.sum((Z @ V) * Z, axis=1),

@@ -218,3 +218,78 @@ def test_block_is_the_covariate_factor_in_every_method(family, kw):
     np.testing.assert_allclose(st.family_state.covariate_blocks[0].eta,
                                glm._nuisance_mean(ref.family_state), atol=2e-3)
     np.testing.assert_allclose(sp.pip, st.pip, atol=1e-10)
+
+
+def _gaussian_block_solve(Z, y):
+    """The exact posterior of alpha in y = Z alpha + e, e ~ N(0, I), alpha ~ N(0, tau I):
+    the block factor's `solve` contract, and the exact log marginal in tau."""
+    ZtZ, Zty = Z.T @ Z, Z.T @ y
+    U, s, _ = np.linalg.svd(Z, full_matrices=False)
+    s2, Uty = s**2, U.T @ y
+
+    def solve(tau, warm):
+        V = np.linalg.inv(ZtZ + np.eye(Z.shape[1]) / tau)
+        return V @ Zty, V
+
+    def log_marginal(tau):  # y ~ N(0, I + tau Z Z'): the rank-k part
+        d = 1.0 + tau * s2
+        return -0.5 * np.sum(np.log(d)) - 0.5 * np.sum(Uty**2 / d) + 0.5 * np.sum(Uty**2)
+
+    return solve, log_marginal
+
+
+@pytest.mark.parametrize("tau_true", [1e-6, 3e-3, 0.5])
+def test_profiled_block_variance_is_the_marginal_likelihood_maximum(tau_true):
+    """On a Gaussian block q(alpha) is the exact posterior, so the EM fixed point the
+    profile solves for is the maximum of the exact marginal likelihood in tau. A tiny
+    tau with strong data still has its interior maximum found (h -> 0 as tau -> 0, so a
+    stop on |h| would take any small tau); pure noise shrinks the block to `lo`."""
+    from gibss.covariate_blocks import profile_block_variance
+
+    rng = np.random.default_rng(3)
+    n, k = 4000, 12
+    Z = rng.standard_normal((n, k)) * np.linspace(40.0, 1.0, k)  # PC-like spectrum
+    y = Z @ (rng.standard_normal(k) * np.sqrt(tau_true)) + rng.standard_normal(n)
+    solve, lm = _gaussian_block_solve(Z, y)
+    grid = np.exp(np.linspace(np.log(1e-9), np.log(1e2), 6000))
+    want = grid[int(np.argmax([lm(t) for t in grid]))]
+    # from 1e-10 at tau_true = 1e-6, |h| = 8e-4: a stop on |h| <= 1e-3 returns the start
+    for start in (1e-10, 1e-8, 1.0, 50.0):
+        tau, m, V = profile_block_variance(solve, start, k)
+        assert abs(np.log(tau / want)) < 5e-3
+        np.testing.assert_allclose(m, solve(tau, None)[0], rtol=1e-12)
+    noise = rng.standard_normal(n)
+    solve0, lm0 = _gaussian_block_solve(Z, noise)
+    if lm0(1e-10) >= max(lm0(t) for t in grid):  # the noise draw's maximum is the boundary
+        assert profile_block_variance(solve0, 1.0, k)[0] == 1e-10
+
+
+def test_profiled_block_tau_reaches_em_fixed_point_in_fewer_sweeps():
+    """In a logistic fit the profiled block tau lands where EM's crawl heads, in fewer
+    sweeps, with the same effects."""
+    rng = np.random.default_rng(0)
+    n, p = 400, 30
+    X = rng.standard_normal((n, p))
+    A = rng.standard_normal((n, 40)) @ np.diag(np.linspace(3, 0.2, 40))
+    Zpc = np.asarray(design_pcs(A, rank=12))
+    eta = -0.3 + X[:, [4, 17]] @ np.array([1.0, -0.9]) + Zpc @ (rng.standard_normal(12) * 0.04)
+    y = rng.binomial(1, 1 / (1 + np.exp(-eta))).astype(float)
+    fits = {}
+    for pvm in ("em", "profile"):
+        blk = CovariateBlock(Zpc, "pc", prior_variance=1.0, estimate_prior_variance=True,
+                             prior_variance_method=pvm)
+        fits[pvm] = fit_glm_susie(X, y, method="gibss_gaussian", prior_variance_method="profile",
+                                  L=3, covariate_blocks=[blk], max_iter=200, tol=1e-6)
+    em, pro = fits["em"], fits["profile"]
+    assert pro.converged and pro.n_iter < em.n_iter
+    tau = [float(f.family_state.covariate_blocks[0].prior_variance) for f in (em, pro)]
+    np.testing.assert_allclose(tau[1], tau[0], rtol=2e-2)
+    np.testing.assert_allclose(np.asarray(pro.pip), np.asarray(em.pip), atol=1e-3)
+
+
+def test_block_prior_variance_method_validation():
+    Z = np.ones((5, 2))
+    with pytest.raises(ValueError, match="'em' or 'profile'"):
+        CovariateBlock(Z, prior_variance_method="newton")
+    with pytest.raises(ValueError, match="scalar"):
+        CovariateBlock(Z, prior_variance=np.ones(2), prior_variance_method="profile")
