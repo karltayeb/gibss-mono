@@ -120,7 +120,7 @@ from .cf_offset import (
     offset_cf_sparse,
 )
 from .operators import BCOOOperator
-from .response import _PROBIT_MIXTURES, Bernoulli, TwoGroupMarginal
+from .response import _PROBIT_MIXTURES, Bernoulli
 
 __all__ = [
     "CharFnSpectral",
@@ -2109,11 +2109,13 @@ class CharFnSpectral(CharFnOffset):
 
     def validate(self, base):
         # the kernel integrates any row of the form y eta - sum_r s_r A(eta + c_r)
-        # (`ResponseModel.softplus_terms`): the logistic base and the two-group marginal
-        if not isinstance(base, (Bernoulli, TwoGroupMarginal)):
+        # (`ResponseModel.softplus_terms`): the logistic base, the two-group marginal, the
+        # proportional-odds row
+        if not base.softplus_rows:
             raise TypeError(
-                "CharFnSpectral supports the logistic (Bernoulli / Binomial) base and the "
-                f"two-group marginal (TwoGroupMarginal); got {type(base).__name__}."
+                "CharFnSpectral supports responses whose rows are shifted logistic "
+                "cumulants (`softplus_rows`: Bernoulli / Binomial / NegativeBinomial, "
+                f"TwoGroupMarginal, ProportionalOdds); got {type(base).__name__}."
             )
 
     @property

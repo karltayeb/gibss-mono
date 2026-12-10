@@ -221,6 +221,27 @@ Main two-group response inputs are:
 
 `twogroup.prep_data(X, y=...)` also accepts a two-column response with columns `[bhat, se]` if you need the lower-level `prep_data` / `initialize_state` / `fit_ibss` flow.
 
+### Proportional odds
+
+Use [`proportional_odds.py`](./proportional_odds.py) for an ordinal response, or a
+ranking cut into bins: `logit P(T_i <= bin k) = theta_{k+1} + eta_i` with free ordered
+thresholds (cumulative-logit regression, as in `ordinal::clm`). Each row is two shifted
+logistic cumulants, so the spectral CF kernel fits it as it fits the logistic and
+two-group families. The thresholds are a plug-in, re-maximized once per sweep, and they
+absorb the intercept. At `n_bins=2` it is the logistic fit on `1(bin 0)`.
+
+```python
+from gibss import proportional_odds as PO
+
+state = PO.fit_proportional_odds_susie(X, scores, n_bins=50, L=5)
+# state.single_effects[l].alpha -> PIPs; a positive effect moves rows toward LOW scores
+# state.family_state.thresholds -> theta (K-1,)
+```
+
+`y` with `n_bins=None` treats every distinct value as its own bin (ordinal labels). Tied
+values always share a bin. `offset_law=` picks "gaussian" (default), "point" or
+"mixture", as for the other spectral fits.
+
 ## Family-state customization
 
 Use `family_state_kwargs` to override family-specific initialization defaults such as:
@@ -369,6 +390,8 @@ The default schedules in each family module show those extra pieces.
 - Use `cox` for survival outcomes; `cox_poisson` for the offset-integrable
   Poisson-Breslow reduction.
 - Use `twogroup.fit` for two-group enrichment on `(bhat, se)`.
+- Use `proportional_odds.fit_proportional_odds_susie` for ordinal responses or binned
+  rankings.
 - Reach for `gibss.legacy.{localjj,globaljj,irls,logistic_localtaylor}` only for
   reference / parity against the generic engine, not for new work.
 

@@ -111,6 +111,7 @@ __all__ = [
     "OffsetLaw",
     "expect_sigmoid",
     "expect_marginal",
+    "expect_softplus",
     "compute_elbo",
     "TwoGroupELBO",
     "default_response",
@@ -317,14 +318,26 @@ def expect_marginal(law, z, llr):
     if law.phi is None:
         zz = z + law.sd * law.nodes
         return jnp.sum(law.wts * (jax.nn.softplus(zz + llr) - jax.nn.softplus(zz)), axis=0)
+    return ((jax.nn.softplus(z + llr) - jax.nn.softplus(z))
+            + _softplus_resid(law, z + llr) - _softplus_resid(law, z))
 
-    def resid(c):
-        cc = jnp.clip(c, -law.zmax, law.zmax)
-        phase = jnp.exp(1j * law.tau[None, :] * cc[:, None])
-        r = ((jnp.real(phase * (1.0 - law.phi)) @ law.cv) + law.edge) / jnp.pi
-        return jnp.where(jnp.abs(c) <= law.zmax, r, 0.0)
 
-    return (jax.nn.softplus(z + llr) - jax.nn.softplus(z)) + resid(z + llr) - resid(z)
+def _softplus_resid(law, c):
+    """CF form of `E A(c_i + o_i) - A(c_i)` (n,), zero beyond the window `|c| > zmax`."""
+    cc = jnp.clip(c, -law.zmax, law.zmax)
+    phase = jnp.exp(1j * law.tau[None, :] * cc[:, None])
+    r = ((jnp.real(phase * (1.0 - law.phi)) @ law.cv) + law.edge) / jnp.pi
+    return jnp.where(jnp.abs(c) <= law.zmax, r, 0.0)
+
+
+def expect_softplus(law, c):
+    """`E A(c_i + o_i)` per row under `law` (`OffsetLaw`), `A = softplus`; `c` (n,). The
+    single-cumulant form of `expect_marginal`, for families whose nuisance enters as a
+    shift (the proportional-odds thresholds)."""
+    c = jnp.asarray(c)
+    if law.phi is None:
+        return jnp.sum(law.wts * jax.nn.softplus(c + law.sd * law.nodes), axis=0)
+    return jax.nn.softplus(c) + _softplus_resid(law, c)
 
 
 _B0_NODES, _B0_WTS = np.polynomial.hermite.hermgauss(64)

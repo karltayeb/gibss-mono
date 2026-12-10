@@ -67,6 +67,7 @@ __all__ = [
     "Poisson",
     "PoissonGamma",
     "ProbitMixture",
+    "ProportionalOdds",
     "ResponseModel",
     "SelfNormQuad",
     "Smoothed",
@@ -100,6 +101,9 @@ class ResponseModel:
     """
 
     quadratic = False
+    # True when every row is `y eta - sum_r s_r A(eta + c_r)` (`softplus_terms`), the form
+    # the spectral CF kernel integrates (`cf_spectral.CharFnSpectral.validate`).
+    softplus_rows = False
 
     def terms(self, eta, aux):
         raise NotImplementedError
@@ -2231,6 +2235,8 @@ class Smoothed(ResponseModel):
 class Bernoulli(ExponentialFamily):
     """Logistic likelihood. aux = y in {0,1}. A = softplus; weight = A'' = s(1-s)."""
 
+    softplus_rows = True
+
     def terms(self, eta, aux):
         s = jax.nn.sigmoid(eta)
         return aux * eta - jax.nn.softplus(eta), aux - s, s * (1.0 - s)
@@ -2357,6 +2363,7 @@ class TwoGroupMarginal(ResponseModel):
         weight = w(eta) = mu(1-mu)  -- the EM/MM majorizer (>=  -loglik'', monotone).
     """
 
+    softplus_rows = True
     # Rows with |llr| above this go to their logistic limit in `softplus_terms` (see there).
     llr_cut: float = 40.0
 
@@ -2381,6 +2388,51 @@ class TwoGroupMarginal(ResponseModel):
         one = jnp.ones_like(llr)
         y = (llr > self.llr_cut).astype(llr.dtype)
         return y, ((one, None), (jnp.where(keep, -one, 0.0), jnp.where(keep, llr, 0.0)))
+
+
+@dataclass(frozen=True)
+class ProportionalOdds(ResponseModel):
+    """Cumulant-logit (proportional odds) row, the thresholds given: `logit P(T_i <= t_k)
+    = theta_k + eta_i`, so a row in bin k has
+
+        P(bin k) = sigma(hi + eta) - sigma(lo + eta),    hi = theta_{k+1}, lo = theta_k,
+
+    with theta_0 = -inf (the bottom bin has no `lo`) and theta_K = +inf (the top bin no
+    `hi`). From sigma(a) - sigma(c) = e^a (1 - e^{c - a}) / ((1 + e^a)(1 + e^c)),
+
+        loglik = has_hi eta - has_hi A(eta + hi) - has_lo A(eta + lo) + const,
+        const  = has_hi hi + has_hi has_lo log(1 - e^{lo - hi}),
+
+    two shifted logistic cumulants of weight +1, so the row is concave in eta and
+    `weight` is the exact curvature. aux = (hi, lo, has_hi, has_lo), each (n,); an absent
+    threshold has has_* = 0 and any finite value. `terms` drops the eta-free `const`
+    (`row_constant`), as the two-group marginal drops log f0: it cancels in every Bayes
+    factor, and `proportional_odds` adds it back where the thresholds move."""
+
+    softplus_rows = True
+
+    def terms(self, eta, aux):
+        hi, lo, has_hi, has_lo = aux
+        s_hi, s_lo = jax.nn.sigmoid(eta + hi), jax.nn.sigmoid(eta + lo)
+        loglik = has_hi * eta - has_hi * jax.nn.softplus(eta + hi) - has_lo * jax.nn.softplus(
+            eta + lo)
+        grad = has_hi * (1.0 - s_hi) - has_lo * s_lo
+        weight = has_hi * s_hi * (1.0 - s_hi) + has_lo * s_lo * (1.0 - s_lo)
+        return loglik, grad, weight
+
+    def softplus_terms(self, aux):
+        """`y = has_hi`, components `(has_hi, hi)` and `(has_lo, lo)`."""
+        hi, lo, has_hi, has_lo = aux
+        return has_hi, ((has_hi, hi), (has_lo, lo))
+
+    @staticmethod
+    def row_constant(aux):
+        """The eta-free part of each row's log-likelihood, (n,): `has_hi hi + has_hi has_lo
+        log(1 - e^{lo - hi})`."""
+        hi, lo, has_hi, has_lo = aux
+        both = has_hi * has_lo
+        gap = jnp.where(both > 0, hi - lo, 1.0)
+        return has_hi * hi + both * jnp.where(both > 0, log1mexp(gap), 0.0)
 
 
 @dataclass(frozen=True)
