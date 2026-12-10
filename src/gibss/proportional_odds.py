@@ -29,7 +29,8 @@ Approximations, named:
      gIBSS, "mixture" CAVI in Q2), in the effects and the threshold step alike.
   3. Thresholds: a plug-in (no q(theta)), the coordinate maximum of the expected
      log-likelihood under the fit's offset law, once per sweep after the effects
-     (`update_thresholds_step`), by L-BFGS on (theta_1, log gaps), which keeps them ordered.
+     (`update_thresholds_step`), by damped Newton with the exact tridiagonal Hessian
+     (each row touches two adjacent thresholds), O(n ntau + K) per step at any K.
      The analogue of the profiled Breslow baseline in `cox`.
   4. No intercept: the thresholds absorb it (the shared intercept is fixed at 0).
   5. Convergence: the exact ELBO (`compute_elbo`, every effect under its exact mixture law)
@@ -74,10 +75,10 @@ __all__ = [
     "expected_loglik",
     "fit_proportional_odds_susie",
     "initialize_state",
+    "maximize_thresholds",
     "ordinal_bins",
     "prep_data",
     "row_aux",
-    "thresholds_from_params",
     "update_covariate_blocks_step",
     "update_effect_index_step",
     "update_thresholds_step",
@@ -127,18 +128,6 @@ def prep_data(X, y, *, n_bins=None, center=None) -> ProportionalOddsData:
     )
 
 
-def thresholds_from_params(u):
-    """`theta` (K-1,) from the unconstrained `u`: theta_1 = u_0, each next threshold the
-    last plus `exp(u_j)`, so any `u` gives an increasing theta."""
-    u = jnp.asarray(u)
-    return u[0] + jnp.concatenate([jnp.zeros(1), jnp.cumsum(jnp.exp(u[1:]))])
-
-
-def _params_from_thresholds(theta):
-    theta = np.asarray(theta, dtype=float)
-    return np.concatenate([theta[:1], np.log(np.diff(theta))])
-
-
 def row_aux(theta, bins):
     """The per-row kernel aux `(hi, lo, has_hi, has_lo)` (`response.ProportionalOdds`): a
     row in bin k has hi = theta_{k+1} unless k = K-1 and lo = theta_k unless k = 0."""
@@ -164,10 +153,86 @@ def expected_loglik(law, z, rows):
 
 
 @jax.jit
-def _threshold_value_and_grad(u, z, law, bins):
-    return jax.value_and_grad(
-        lambda u: jnp.sum(expected_loglik(law, z, row_aux(thresholds_from_params(u), bins)))
-    )(u)
+def _threshold_value(theta, z, law, bins):
+    return jnp.sum(expected_loglik(law, z, row_aux(theta, bins)))
+
+
+@jax.jit
+def _threshold_newton_terms(theta, z, law, bins):
+    """`(F, g, d, e)`: the threshold objective `F = sum_i E log P(T_i | eta_i)`, its gradient
+    `g` (K-1,) and its Hessian as the tridiagonal (diagonal `d` (K-1,), off-diagonal `e`
+    (K-2,), `e_k = H[k, k+1]`). Row i in bin k touches only hi = theta_{k+1} and lo =
+    theta_k. Its softplus terms are separable in them, so they add to the diagonal only,
+    and the gap term `log(1 - e^{lo - hi})` couples the two, the only off-diagonal entry.
+    Per-row derivatives come from `expect_softplus` by elementwise autodiff (each row's
+    expectation depends on its own argument only): O(n ntau) for all of them."""
+    hi, lo, has_hi, has_lo = rows = row_aux(theta, bins)
+    km1 = theta.shape[0]
+
+    def ea(c):
+        return jnp.sum(TG.expect_softplus(law, c))
+
+    def derivs(c):  # E sigma(c + o), E sigma'(c + o), elementwise
+        return jax.jvp(jax.grad(ea), (c,), (jnp.ones_like(c),))
+
+    s_hi, w_hi = derivs(z + hi)
+    s_lo, w_lo = derivs(z + lo)
+    both = has_hi * has_lo
+    x = jnp.where(both > 0, hi - lo, 1.0)
+    g1 = 1.0 / jnp.expm1(x)  # d/dx log(1 - e^{-x})
+    g2 = both * (g1 + g1 * g1)  # minus its second derivative
+    g1 = both * g1
+    d_hi = has_hi * (1.0 - s_hi) + g1
+    d_lo = -has_lo * s_lo - g1
+    h_hi = -has_hi * w_hi - g2
+    h_lo = -has_lo * w_lo - g2
+    i_hi = jnp.clip(bins, 0, km1 - 1)
+    i_lo = jnp.clip(bins - 1, 0, km1 - 1)
+
+    def scatter(v_hi, v_lo):
+        return (jax.ops.segment_sum(has_hi * v_hi, i_hi, num_segments=km1)
+                + jax.ops.segment_sum(has_lo * v_lo, i_lo, num_segments=km1))
+
+    off = jax.ops.segment_sum(g2, jnp.clip(bins - 1, 0, max(km1 - 2, 0)),
+                              num_segments=max(km1 - 1, 0))
+    F = jnp.sum(expected_loglik(law, z, rows))
+    return F, scatter(d_hi, d_lo), scatter(h_hi, h_lo), off
+
+
+@jax.jit
+def _newton_direction(g, d, e):
+    """`-H^{-1} g` for the negative-definite tridiagonal H = (d, e)."""
+    zero = jnp.zeros(1)
+    lower = jnp.concatenate([zero, -e])
+    upper = jnp.concatenate([-e, zero])
+    rhs = g[:, None]
+    return jax.lax.linalg.tridiagonal_solve(lower, -d, upper, rhs)[:, 0]
+
+
+def maximize_thresholds(theta, z, law, bins, max_steps=100, tol=1e-10):
+    """Damped Newton on the concave threshold objective with the exact tridiagonal Hessian
+    (`_threshold_newton_terms`): O(n ntau + K) per step, so K = n (every distinct value its
+    own bin) costs about what K = 20 does. The step halves until the thresholds stay
+    increasing and F rises; stops when the Newton decrement `g' step / 2` is below `tol`
+    (1 + |F|) nats."""
+    theta = jnp.asarray(theta)
+    for _ in range(max_steps):
+        F, g, d, e = _threshold_newton_terms(theta, z, law, bins)
+        step = _newton_direction(g, d, e)
+        dec = 0.5 * float(g @ step)
+        if not dec > tol * (1.0 + abs(float(F))):
+            break
+        t = 1.0
+        for _ in range(60):
+            cand = theta + t * step
+            if bool(jnp.all(jnp.diff(cand) > 0)) and float(
+                    _threshold_value(cand, z, law, bins)) > float(F):
+                theta = cand
+                break
+            t *= 0.5
+        else:  # no ascent along the Newton direction: roundoff, stop here
+            break
+    return theta
 
 
 def initial_thresholds(bins, K):
@@ -218,19 +283,15 @@ def _z(state):
 
 def update_thresholds_step(data, state):
     """The thresholds at the coordinate maximum of `sum_i E log P(T_i | eta_i)` under the
-    fit's offset law (`twogroup.offset_rule`), the effects fixed: L-BFGS on (theta_1, log
-    gaps) with the exact gradient. Concave in theta (each row's log P is log-concave in its
-    two thresholds), so the maximum is unique."""
+    fit's offset law (`twogroup.offset_rule`), the effects fixed (`maximize_thresholds`).
+    Concave in theta (each row's log P is log-concave in its two thresholds), so the
+    maximum is unique."""
     fs = state.family_state
     if not fs.estimate_thresholds:
         return state
     law = TG.offset_rule(state, include_intercept_var=True, data=data)
-    z = _z(state)
     bins = jnp.asarray(data.bins)
-    u0 = _params_from_thresholds(fs.thresholds)
-    u = TG.maximize_lbfgs(lambda u: _threshold_value_and_grad(u, z, law, bins), u0,
-                          max_iter=2000)
-    theta = thresholds_from_params(jnp.asarray(u))
+    theta = maximize_thresholds(fs.thresholds, _z(state), law, bins)
     return replace(state, family_state=replace(fs, thresholds=theta,
                                                rows=row_aux(theta, bins)))
 

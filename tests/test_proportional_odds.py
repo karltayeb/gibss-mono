@@ -160,3 +160,30 @@ def test_invalid_configurations_raise():
         CharFnSpectral().validate(Poisson())
     CharFnSpectral().validate(Bernoulli())
     CharFnSpectral().validate(ProportionalOdds())
+
+
+def test_newton_terms_are_the_exact_tridiagonal_hessian():
+    X, T = _sim(6, n=200)
+    st = PO.fit_proportional_odds_susie(X, T, n_bins=12, L=2, max_iter=2)
+    data = PO.prep_data(X, T, n_bins=12, center=True)
+    law, z = TG.offset_rule(st, data=data), PO._z(st)
+    theta = jnp.asarray(st.family_state.thresholds) + 0.3 * jnp.sin(jnp.arange(11.0))
+    _, g, d, e = PO._threshold_newton_terms(theta, z, law, data.bins)
+
+    def f(t):
+        return PO._threshold_value(t, z, law, data.bins)
+
+    H = jax.hessian(f)(theta)
+    np.testing.assert_allclose(g, jax.grad(f)(theta), atol=1e-10)
+    np.testing.assert_allclose(d, jnp.diag(H), atol=1e-10)
+    np.testing.assert_allclose(e, jnp.diag(H, 1), atol=1e-10)
+    np.testing.assert_array_equal(jnp.triu(H, 2), 0.0)
+
+
+def test_every_distinct_value_its_own_bin():
+    """K = n: n - 1 thresholds, one per gap between sorted values (rms::orm's model)."""
+    X, T = _sim(7, n=300)
+    st = PO.fit_proportional_odds_susie(X, T, L=2)
+    theta = np.asarray(st.family_state.thresholds)
+    assert theta.shape == (299,) and np.all(np.diff(theta) > 0)
+    assert {int(np.argmax(e.alpha)) for e in st.single_effects} == {3, 7}
