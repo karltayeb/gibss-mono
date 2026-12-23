@@ -53,11 +53,13 @@ __all__ = [
     "Adjusted",
     "Bernoulli",
     "Binomial",
+    "Cloglog",
     "Compress",
     "CompressSelfNorm",
     "ExponentialFamily",
     "Gaussian",
     "GroupedPH",
+    "HazardRows",
     "JJEnvelope",
     "JJFixed",
     "LogNormal",
@@ -101,9 +103,12 @@ class ResponseModel:
     """
 
     quadratic = False
-    # True when every row is `y eta - sum_r s_r A(eta + c_r)` (`softplus_terms`), the form
-    # the spectral CF kernel integrates (`cf_spectral.CharFnSpectral.validate`).
+    # True when every row is `y eta - sum_r s_r A(eta + c_r)` (`softplus_terms`), plus an
+    # optional rate term `- w e^eta` (`exposure`), the form the spectral CF kernel
+    # integrates (`cf_spectral.CharFnSpectral.validate`). `spectral_cumulant` names A:
+    # "logistic" (softplus) or "cloglog" (G(z) = z - log(1 - exp(-e^z)), `mellin`).
     softplus_rows = False
+    spectral_cumulant = "logistic"
 
     def terms(self, eta, aux):
         raise NotImplementedError
@@ -125,6 +130,11 @@ class ResponseModel:
         Meaningful only for responses whose log-likelihood has this form."""
         y, s = self.unpack(aux)
         return y, ((s, None),)
+
+    def exposure(self, aux):
+        """`log w` (n,) of the row's rate term `- w e^eta` (`-inf` for none), or None when
+        no row has one (every logistic-cumulant row). Part of the `softplus_rows` form."""
+        return None
 
     def cumulant_terms(self, eta):
         """The y-free UNIT cumulant in `terms` sign convention, `(-A, -A', A'')` at scale 1:
@@ -2521,6 +2531,86 @@ class GroupedPH(ResponseModel):
         grad = jnp.where(is_int, g_int, y - mu)
         weight = jnp.where(is_int, w_int, mu)
         return loglik, grad, weight
+
+
+def _log_or_neg_inf(w):
+    w = jnp.asarray(w, dtype=jnp.float64)
+    return jnp.where(w > 0.0, jnp.log(jnp.where(w > 0.0, w, 1.0)), -jnp.inf)
+
+
+@dataclass(frozen=True)
+class Cloglog(ResponseModel):
+    """Binary (or binomial) response with the complementary log-log link: P(y = 1) = 1 -
+    exp(-e^eta), the grouped-time proportional-hazards model of an event by a fixed time.
+    aux = y (0/1) or (y, n_trials) (y successes in n trials, each with that probability).
+
+        loglik = y log(1 - exp(-mu)) - (n - y) mu,      mu = e^eta,
+        grad   = y phi(mu) - (n - y) mu,                phi(x) = x / (e^x - 1),
+        weight = y h(mu) + (n - y) mu                   (h = -x phi'(x): exact, concave).
+
+    In the spectral form (`softplus_rows`) the row is `y eta - y G(eta) - (n - y) e^eta`,
+    G the cloglog cumulant (`mellin`): one cumulant component of weight y and a rate term
+    of weight n - y. The binomial row drops the eta-free `log C(n, y)`."""
+
+    softplus_rows = True
+    spectral_cumulant = "cloglog"
+
+    def unpack(self, aux):
+        if isinstance(aux, tuple):
+            return aux[0], aux[1]
+        return aux, 1.0
+
+    def terms(self, eta, aux):
+        y, n = self.unpack(aux)
+        mu = jnp.exp(eta)
+        rest = n - y
+        return (y * log1mexp(mu) - rest * mu, y * cloglog_phi(mu) - rest * mu,
+                y * cloglog_curv(mu) + rest * mu)
+
+    def softplus_terms(self, aux):
+        y, _ = self.unpack(aux)
+        return y, ((y, None),)
+
+    def exposure(self, aux):
+        y, n = self.unpack(aux)
+        return _log_or_neg_inf(jnp.asarray(n) - jnp.asarray(y))
+
+
+@dataclass(frozen=True)
+class HazardRows(ResponseModel):
+    """The general censored-hazards row, the baseline given: with `mu = e^eta`,
+
+        loglik = y eta - s G(eta + c) - w mu,     G(z) = z - log(1 - exp(-e^z)),
+
+    aux = (y, s, c, log_w), each (n,), with `log_w = -inf` for no rate term. Every
+    proportional-hazards or reverse proportional-hazards likelihood with exact, right-,
+    left- or interval-censored times is of this form up to an eta-free constant
+    (`hazards.hazard_rows`): an exact event is `(1, 0, 0, log H)`, an event inside a window
+    of hazard increment D after hazard H_L is `(1, 1, log D, log H_L)`, plus the constant
+    log D. A cloglog binary row is `(y, y, 0, log(1 - y))`.
+
+        grad   = y - s G'(eta + c) - w mu,
+        weight = s G''(eta + c) + w mu           (G convex: exact, concave)."""
+
+    softplus_rows = True
+    spectral_cumulant = "cloglog"
+
+    def terms(self, eta, aux):
+        from .mellin import cloglog_cumulant  # circular-import guard
+
+        y, s, c, log_w = aux
+        G, G1, G2 = cloglog_cumulant(eta + c)
+        rate = jnp.exp(eta + log_w)
+        has = s != 0.0
+        G, G1, G2 = (jnp.where(has, a, 0.0) for a in (G, G1, G2))
+        return y * eta - s * G - rate, y - s * G1 - rate, s * G2 + rate
+
+    def softplus_terms(self, aux):
+        y, s, c, _ = aux
+        return y, ((s, c),)
+
+    def exposure(self, aux):
+        return jnp.asarray(aux[3], dtype=jnp.float64)
 
 
 def log_link_shift_sums(y, offset, log_rate, cap=None, op=None):

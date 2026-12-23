@@ -25,6 +25,15 @@ the mean difference times 1/2. The half-line integrand stays bounded at t = 0 ev
 the means differ: it tends to `-(s_P^2 - s_Q^2)/2 - (mu_P - mu_Q) z`, `s^2` the second
 moments.
 
+Two cumulants have this form (`CUMULANTS`, picked by the rows' `spectral_cumulant`): the
+logistic softplus, and the complementary log-log cumulant `G(z) = z - log(1 - exp(-e^z))`
+of proportional-hazards rows, whose kernel comes from a Mellin transform, `psi(t) = -t^2
+Gamma(-it) zeta(1 - it)` (`mellin`). That kernel is complex (`G''` is skewed), so the sums
+read `Re[psi (...)]`; it shares `psi(0) = 1`, the zero linear term at 0 and the tail slopes 0
+and 1, so the t = 0 limit and the affine term are the same. A row may also carry a rate term
+`- w e^eta` (a survival exposure, the y = 0 cloglog row), integrated in closed form by the
+offset's log-MGF next to the Fourier sum (`Exposure`).
+
 The SER update of effect j on a column with design value `u_ij` takes P = `o'_i + u_ij
 b`: the other effects' offset (CF `phi_i`, mean carried in `eta_i`) plus the effect,
 `phi_P = phi_i h_ij`, `h_ij(t) = exp(i t u_ij m_j - t^2 u_ij^2 s_j^2 / 2)`.
@@ -119,12 +128,16 @@ from .cf_offset import (
     offset_cf,
     offset_cf_sparse,
 )
+from .mellin import cloglog_cumulant, cloglog_frequency_grid, cloglog_tail_Tmax
 from .operators import BCOOOperator
+from .poisson_offset import log_kappa_dense, log_kappa_sparse
 from .response import _PROBIT_MIXTURES, Bernoulli
 
 __all__ = [
+    "CUMULANTS",
     "CharFnSpectral",
     "ChebDesign",
+    "Exposure",
     "SparseChebDesign",
     "SparseDesign",
     "sparse_design",
@@ -138,6 +151,7 @@ __all__ = [
     "cheb_error",
     "cheb_factor",
     "cheb_factor_tail",
+    "cumulant_of",
     "dense_design",
     "glm_spectral_ser",
     "glm_spectral_ser_profiled",
@@ -160,20 +174,45 @@ __all__ = [
 # ----------------------------------------------------------------------------------------
 
 
+# The cumulants the kernel integrates (`ResponseModel.spectral_cumulant`): the row is `y eta
+# - sum_r s_r A(eta + c_r)` with A = softplus ("logistic") or the complementary log-log
+# cumulant G(z) = z - log(1 - exp(-e^z)) ("cloglog", `mellin`). Both have tail slopes 0 and 1
+# and a kernel psi with psi(0) = 1 and no linear term at 0, so the identity's t = 0 limit
+# and affine term are the same for both; the cloglog kernel is complex.
+CUMULANTS = ("logistic", "cloglog")
+
+
+def cumulant_of(base) -> str:
+    """The cumulant of a response's rows (`ResponseModel.spectral_cumulant`)."""
+    return getattr(base, "spectral_cumulant", "logistic")
+
+
 @dataclass(frozen=True)
 class Reference:
     """The reference law Q of the Fourier residual (module docstring, "References").
     `kind` is "null", "plugin" or "gaussian"; `order` is the probit-mixture order the
-    gaussian reference's cumulant uses (ignored otherwise). Hashable, so it is a static
-    argument of the jitted kernels."""
+    gaussian reference's cumulant uses (ignored otherwise); `cumulant` is the rows'
+    cumulant (`CUMULANTS`), which fixes the kernel `psi` and the plug-in reference's closed
+    form. The gaussian reference exists for the logistic cumulant only (its closed form is
+    the probit mixture's). Hashable, so it is a static argument of the jitted kernels."""
 
     kind: str = "null"
     order: int = 8
+    cumulant: str = "logistic"
 
     def __post_init__(self):
         if self.kind not in ("null", "plugin", "gaussian"):
             raise ValueError(
                 f"Reference: kind must be 'null', 'plugin' or 'gaussian'; got {self.kind!r}."
+            )
+        if self.cumulant not in CUMULANTS:
+            raise ValueError(
+                f"Reference: cumulant must be one of {CUMULANTS}; got {self.cumulant!r}."
+            )
+        if self.kind == "gaussian" and self.cumulant != "logistic":
+            raise ValueError(
+                "Reference: the gaussian reference's closed form is the probit mixture of "
+                f"the logistic cumulant; use 'null' or 'plugin' for {self.cumulant!r} rows."
             )
         if self.kind == "gaussian" and self.order not in _PROBIT_MIXTURES:
             raise ValueError(
@@ -182,21 +221,26 @@ class Reference:
             )
 
     @property
-    def logistic(self) -> bool:
-        """Does the kernel run under the logistic cumulant (else the probit mixture)?"""
-        return self.kind != "gaussian"
+    def gaussian(self) -> bool:
+        """Is the reference the moment-matched Gaussian (else a point mass at rest)?"""
+        return self.kind == "gaussian"
 
     def tail_Tmax(self, tol: float) -> float:
-        """Frequency cutoff of the kernel: the logistic `psi` tail, or the mixture's."""
-        if self.logistic:
-            return _psi_tail_Tmax(tol)
-        return _mixture_tail_Tmax(self.order, tol)
+        """Frequency cutoff of the kernel: the `psi` tail of the cumulant, or the probit
+        mixture's under the gaussian reference."""
+        if self.gaussian:
+            return _mixture_tail_Tmax(self.order, tol)
+        if self.cumulant == "cloglog":
+            return cloglog_tail_Tmax(float(tol))
+        return _psi_tail_Tmax(tol)
 
     def grid(self, Tmax: float, ntau: int):
         """`(tau, wq, kernel)` on `[0, Tmax]`."""
-        if self.logistic:
-            return _frequency_grid(Tmax, ntau)
-        return _reference_grid(self.order, Tmax, ntau)
+        if self.gaussian:
+            return _reference_grid(self.order, Tmax, ntau)
+        if self.cumulant == "cloglog":
+            return cloglog_frequency_grid(Tmax, ntau)
+        return _frequency_grid(Tmax, ntau)
 
     def pad(self, tol: float) -> float:
         """Margin the grid's period must clear beyond the reach (`spectral_ntau`): an
@@ -241,7 +285,13 @@ class SpectralAux(NamedTuple):
     """Per-update data for `glm_spectral_ser`: the observation leaf `y` (`y`, or `(y,
     n_trials)`), the zero-mean offset CF `phi` (n, ntau) of the OTHER effects (and any
     homogeneous Gaussian offset), its per-row variance `V` (n,), and the frequency grid
-    `(tau, wq, psi)` (`psi` the kernel: logistic, or the probit mixture's)."""
+    `(tau, wq, psi)` (`psi` the kernel: logistic, cloglog (complex) or the probit
+    mixture's).
+
+    `log_exposure` (n,) or None: rows with a rate term `- w_i e^{eta_i}`
+    (`ResponseModel.exposure`) carry `log w_i + log E e^{o_i}`, the zero-mean offset's
+    log-MGF under the same law as `phi` folded in, so the rate's expectation at any
+    predictor `eta` is `exp(eta + log_exposure)` (`-inf` for no rate)."""
 
     y: Any
     phi: Any
@@ -249,6 +299,7 @@ class SpectralAux(NamedTuple):
     tau: Any
     wq: Any
     psi: Any
+    log_exposure: Any = None
 
 
 class TwoLevelDesign(NamedTuple):
@@ -638,7 +689,9 @@ def _offset_extent(base, y, offset):
 
 def _weights(tau, wq, psi):
     """Trapezoid x kernel weights for the value (`/t^2`), first-derivative (`/t`) and
-    higher channels; the t = 0 node is excluded here and handled by its analytic limit."""
+    higher channels; the t = 0 node is excluded here and handled by its analytic limit.
+    Complex when `psi` is (the cloglog kernel): every sum then reads `Re` / `Im` of the
+    weight times the integrand (`_channels`, `_re_dot`)."""
     pos = tau > 0
     ts = jnp.where(pos, tau, 1.0)
     base = wq * psi
@@ -649,22 +702,43 @@ def _weights(tau, wq, psi):
     )
 
 
-def _channels(a, b, s, t, re, im, cv, c1, c2, axis):
+def _channels(a, b, s, t, X, cv, c1, c2, axis):
     """The six (m, s)-channels `(val, d_m, d_s, d_mm, d_ms, d_ss)` of a Fourier sum
-    `sum_k w_k psi_k Re[F S] / t_k^2` for a factor `F = exp(i t a m - t^2 b s^2 / 2)`:
-    each m-derivative multiplies the integrand by `i t a`, each s-derivative by `-t^2 b
-    s` (plus the product rule), so every channel is the same `(re, im) = (Re, Im)[F S]`
-    under a different real weight. `axis` is the axis reduced (the grid, or the rows)."""
+    `sum_k w_k Re[psi_k F S] / t_k^2` for a factor `F = exp(i t a m - t^2 b s^2 / 2)`,
+    `X = F S`: each m-derivative multiplies the integrand by `i t a`, each s-derivative by
+    `-t^2 b s` (plus the product rule), so every channel is `Re` or `Im` of the same
+    `psi X` under a different real weight. `axis` is the axis reduced (the grid, or the
+    rows). A real kernel takes `(Re, Im) X` once; a complex one (cloglog) multiplies
+    first, once per weight."""
+    if jnp.iscomplexobj(cv):
+        r0, i1, r2, i2 = (jnp.real(cv * X), jnp.imag(c1 * X), jnp.real(c2 * X),
+                          jnp.imag(c2 * X))
+        w0 = w1 = w2 = 1.0
+    else:
+        re, im = jnp.real(X), jnp.imag(X)
+        r0, i1, r2, i2 = re, im, re, im
+        w0, w1, w2 = cv, c1, c2
     return jnp.stack(
         [
-            jnp.sum(cv * re, axis=axis),
-            jnp.sum(c1 * (-a * im), axis=axis),
-            jnp.sum(c2 * (-b * s * re), axis=axis),
-            jnp.sum(c2 * (-a * a * re), axis=axis),
-            jnp.sum(c2 * (t * a * b * s * im), axis=axis),
-            jnp.sum(c2 * ((-b + t * t * b * b * s * s) * re), axis=axis),
+            jnp.sum(w0 * r0, axis=axis),
+            jnp.sum(w1 * (-a * i1), axis=axis),
+            jnp.sum(w2 * (-b * s * r2), axis=axis),
+            jnp.sum(w2 * (-a * a * r2), axis=axis),
+            jnp.sum(w2 * (t * a * b * s * i2), axis=axis),
+            jnp.sum(w2 * ((-b + t * t * b * b * s * s) * r2), axis=axis),
         ]
     )
+
+
+def _re_dot(X, w):
+    """`Re[X @ w]` for a real or complex weight vector `w` (real: `Re X @ w`, one real
+    product)."""
+    return jnp.real(X @ w) if jnp.iscomplexobj(w) else jnp.real(X) @ w
+
+
+def _im_dot(X, w):
+    """`Im[X @ w]`, as `_re_dot`."""
+    return jnp.imag(X @ w) if jnp.iscomplexobj(w) else jnp.imag(X) @ w
 
 
 def _edge(ref: Reference, M0, M1, M2, E0, E1, V0, ell, m, s):
@@ -820,15 +894,20 @@ def _closed_prepare(ref, design, aux, offset, rows):
     )
 
 
-def _plugin_channels(z, a, sw):
-    """`sum sw A(z)` with `z = eta + a m` under the logistic cumulant: the value and its
-    m-derivatives; no s-dependence."""
+def _cumulant_derivs(cumulant, z):
+    """`(A, A', A'')` at `z` for the rows' cumulant (`CUMULANTS`)."""
+    if cumulant == "cloglog":
+        return cloglog_cumulant(z)
     sig = jax.nn.sigmoid(z)
+    return jax.nn.softplus(z), sig, sig * (1.0 - sig)
+
+
+def _plugin_channels(cumulant, z, a, sw):
+    """`sum sw A(z)` with `z = eta + a m` under the rows' cumulant: the value and its
+    m-derivatives; no s-dependence."""
+    A0, A1, A2 = _cumulant_derivs(cumulant, z)
     zero = jnp.zeros_like(z)
-    return jnp.stack(
-        [sw * jax.nn.softplus(z), sw * a * sig, zero, sw * a * a * sig * (1.0 - sig),
-         zero, zero]
-    )
+    return jnp.stack([sw * A0, sw * a * A1, zero, sw * a * a * A2, zero, zero])
 
 
 def _gauss_channels(order, z, w, a, b, s, sw):
@@ -869,7 +948,7 @@ def _closed_terms(ref, closed, m, s):
         a, b = closed.a, closed.b
         z = closed.eta + a * m[c]
         if ref.kind == "plugin":
-            ch = _plugin_channels(z, a, closed.sw)
+            ch = _plugin_channels(ref.cumulant, z, a, closed.sw)
         else:
             ch = _gauss_channels(ref.order, z, closed.V + b * s[c] ** 2, a, b, s[c], closed.sw)
         return segment_sum(ch.T, c, num_segments=p).T
@@ -885,7 +964,7 @@ def _closed_terms(ref, closed, m, s):
             z = eta[:, None] + x * mj[None, :]
             sw = sw[:, None]
             if ref.kind == "plugin":
-                ch = _plugin_channels(z, x, sw)
+                ch = _plugin_channels(ref.cumulant, z, x, sw)
             else:
                 w = closed.V[:, None] + x * x * sj[None, :] ** 2
                 ch = _gauss_channels(ref.order, z, w, x, x * x, sj[None, :], sw)
@@ -893,6 +972,79 @@ def _closed_terms(ref, closed, m, s):
         return acc  # (6, pb)
 
     out = jax.lax.map(block, (closed.Xb, mb, sb))  # (nb, 6, pb)
+    return out.transpose(1, 0, 2).reshape(6, nb * pb)[:, :p]
+
+
+# --- the rate term --------------------------------------------------------------------
+#
+# A row's rate term `- w_i e^{eta_i}` integrates in closed form: at `b ~ N(m, s^2)` on a
+# column with value `u_ij`, `E w_i e^{eta_i + o_i + u_ij b} = r_i exp(u_ij m + u_ij^2 s^2
+# / 2)`, `r_i = exp(eta_i + log_exposure_i)` (`SpectralAux.log_exposure` holds the offset's
+# log-MGF). No grid, so no aliasing: the rate rides next to the Fourier sum, collapsed the
+# way the design collapses (exact on every design, the Chebyshev ones included: their
+# interpolation is of the CF factor only).
+
+
+class Exposure(NamedTuple):
+    """The rate term's per-update data. Collapsed designs: `u` (K, p) the levels and `r`
+    (K, p) the rates summed over each level's rows. Dense: `u` None, `r` (n,) per row.
+    Sparse: `u` None, `r` (n,) per row, the baseline taking the row total. `total` is `sum_i
+    r_i`, the term's size at rest (the solve's roundoff floor)."""
+
+    u: Any
+    r: Any
+    total: Any
+
+
+def _exposure_prepare(design, aux, offset):
+    """`Exposure` for this update, or None when no row has a rate term."""
+    if aux.log_exposure is None:
+        return None
+    r = jnp.exp(offset + aux.log_exposure)
+    tot = jnp.sum(r)
+    if isinstance(design, TwoLevelDesign):
+        r1 = (r[None, :] @ design.B)[0]
+        return Exposure(jnp.stack([design.hi, design.lo]),
+                        jnp.stack([r1, jnp.maximum(tot - r1, 0.0)]), tot)
+    if isinstance(design, LevelDesign):
+        R = [(r[None, :] @ _level_members(design, k))[0] for k in range(1, design.K)]
+        r0 = jnp.maximum(tot - sum(R), 0.0) if R else jnp.full(design.levels.shape[1], tot)
+        return Exposure(design.levels, jnp.stack([r0] + R), tot)
+    return Exposure(None, r, tot)
+
+
+def _rate_channels(u, r, m, s):
+    """The six channels of `r exp(u m + u^2 s^2 / 2)` (elementwise; `r = 0` entries are 0
+    even where the exponential overflows)."""
+    u2 = u * u
+    g = jnp.where(r > 0.0, r * jnp.exp(u * m + 0.5 * u2 * s * s), 0.0)
+    return jnp.stack([g, u * g, u2 * s * g, u2 * g, u2 * u * s * g, (u2 + u2 * u2 * s * s) * g])
+
+
+def _exposure_terms(design, ex, m, s):
+    """`sum_i E w_i e^{eta_i + o_i + u_ij b}` per column at `b ~ N(m, s^2)` and its (m,
+    s)-derivatives, (6, p)."""
+    if ex.u is not None:  # collapsed: one term per level
+        return jnp.sum(_rate_channels(ex.u, ex.r, m[None, :], s[None, :]), axis=1)
+    if isinstance(design, (SparseDesign, SparseChebDesign)):
+        sd = design.sparse if isinstance(design, SparseChebDesign) else design
+        p = m.shape[0]
+        c = sd.cols
+        base = _rate_channels(sd.base, ex.total + 0.0 * m, m, s)
+        rr = ex.r[sd.rows]
+        jump = (_rate_channels(sd.vals, rr, m[c], s[c])
+                - _rate_channels(sd.base[c], rr, m[c], s[c]))
+        return base + segment_sum(jump.T, c, num_segments=p).T
+    d = _dense_of(design)
+    p = m.shape[0]
+    mb, sb = _blocked(d, m, 0.0), _blocked(d, s, 0.0)
+
+    def block(args):
+        x, mj, sj = args
+        return jnp.sum(_rate_channels(x, ex.r[:, None], mj[None, :], sj[None, :]), axis=1)
+
+    out = jax.lax.map(block, (d.Xb, mb, sb))  # (nb, 6, pb)
+    nb, _, pb = d.Xb.shape
     return out.transpose(1, 0, 2).reshape(6, nb * pb)[:, :p]
 
 
@@ -913,6 +1065,7 @@ class LevelPre(NamedTuple):
     vg: Any
     ell: Any
     closed: Any
+    expo: Any = None  # the rate term (`Exposure`), or None
 
 
 class EntryPre(NamedTuple):
@@ -925,6 +1078,7 @@ class EntryPre(NamedTuple):
     sum_re: Any
     mom: Any
     closed: Any
+    expo: Any = None
 
 
 def _collapse(ref, design, aux, offset, base):
@@ -1018,8 +1172,10 @@ def _dense_prepare(ref, design, aux, offset, base):
     Z = _ref_weights(ref, aux, offset, mult)
     ytil, M1, M2, E1 = _dense_moments(design, y, rows.s, rows.se)
     mom = (jnp.sum(rows.s), jnp.sum(rows.se), jnp.sum(rows.s * aux.V), M1, M2, E1)
+    # the null's "- 1" term reads Re[psi sum_i W]: the real part suffices for a real kernel
+    sum_w = jnp.sum(W, axis=0) if jnp.iscomplexobj(aux.psi) else jnp.sum(jnp.real(W), axis=0)
     pre = EntryPre(
-        W.T, None if Z is None else Z.T, jnp.sum(jnp.real(W), axis=0), mom,
+        W.T, None if Z is None else Z.T, sum_w, mom,
         _closed_prepare(ref, design, aux, offset, rows),
     )
     return pre, ytil
@@ -1167,6 +1323,7 @@ class SparseEntryPre(NamedTuple):
     W: Any
     Z: Any
     mom: Any
+    expo: Any = None
 
 
 def _entry_prepare(ref, design, aux, offset, base):
@@ -1208,12 +1365,12 @@ def _entry_sums(ref, design, pre, aux, m, s, chunk_elems=1 << 20):
         u1 = uu[:, None]
         P = jnp.exp(1j * t * u1 * mm[:, None] - 0.5 * t**2 * u1**2 * ss[:, None] ** 2)
         PW = P * W
-        tr = _channels(u1, u1 * u1, ss[:, None], t, jnp.real(PW), jnp.imag(PW), cv, c1, c2, 1)
+        tr = _channels(u1, u1 * u1, ss[:, None], t, PW, cv, c1, c2, 1)
         a, b = _factor_ab(ref, u1, ell[:, None])
         Zr = W if Z is None else Z
         Q = jnp.exp(1j * t * a * mm[:, None] - 0.5 * t**2 * b * ss[:, None] ** 2)
         QZ = Q * Zr
-        tr = tr - _channels(a, b, ss[:, None], t, jnp.real(QZ), jnp.imag(QZ), cv, c1, c2, 1)
+        tr = tr - _channels(a, b, ss[:, None], t, QZ, cv, c1, c2, 1)
         li, af = _edge_level(ref, uu, a[:, 0], b[:, 0], ng, eg, vg, mm, ss)
         return tr, li, af
 
@@ -1236,21 +1393,33 @@ def _entry_sums(ref, design, pre, aux, m, s, chunk_elems=1 << 20):
     return trap, lim, aff
 
 
+def _check_cumulant(ref, base):
+    if ref.cumulant != cumulant_of(base):
+        raise ValueError(
+            f"cf_spectral: the reference integrates the {ref.cumulant!r} cumulant but "
+            f"{type(base).__name__} rows are {cumulant_of(base)!r} "
+            "(build it with CharFnSpectral.ref_for(base))."
+        )
+
+
 @partial(jax.jit, static_argnames=("ref", "base"))
 def _prepare(ref, design, aux, offset, base):
     """Everything the kernel's Newton loop reads that does not depend on `(m, s)`:
     `(pre, ytil)` with `ytil = sum_i y_i xt_ij`."""
+    _check_cumulant(ref, base)
     if isinstance(design, DenseDesign):
-        return _dense_prepare(ref, design, aux, offset, base)
-    if isinstance(design, ChebDesign):
-        return _cheb_prepare(ref, design, aux, offset, base)
-    if isinstance(design, SparseChebDesign):
-        return _cheb_prepare_sparse(ref, design, aux, offset, base)
-    if isinstance(design, SparseDesign):
-        return _entry_prepare(ref, design, aux, offset, base)
-    if isinstance(design, LevelDesign):
-        return _collapse_levels(ref, design, aux, offset, base)
-    return _collapse(ref, design, aux, offset, base)
+        pre, ytil = _dense_prepare(ref, design, aux, offset, base)
+    elif isinstance(design, ChebDesign):
+        pre, ytil = _cheb_prepare(ref, design, aux, offset, base)
+    elif isinstance(design, SparseChebDesign):
+        pre, ytil = _cheb_prepare_sparse(ref, design, aux, offset, base)
+    elif isinstance(design, SparseDesign):
+        pre, ytil = _entry_prepare(ref, design, aux, offset, base)
+    elif isinstance(design, LevelDesign):
+        pre, ytil = _collapse_levels(ref, design, aux, offset, base)
+    else:
+        pre, ytil = _collapse(ref, design, aux, offset, base)
+    return pre._replace(expo=_exposure_prepare(design, aux, offset)), ytil
 
 
 def _level_sums(ref, pre, aux, m, s):
@@ -1268,11 +1437,11 @@ def _level_sums(ref, pre, aux, m, s):
         uu = u[:, None]
         P = jnp.exp(1j * t * uu * mm - 0.5 * t**2 * uu**2 * ss**2)
         PS = P * S
-        trap = trap + _channels(uu, uu * uu, ss, t, jnp.real(PS), jnp.imag(PS), cv, c1, c2, 1)
+        trap = trap + _channels(uu, uu * uu, ss, t, PS, cv, c1, c2, 1)
         a, b = _factor_ab(ref, uu, ell[:, None])
         Q = jnp.exp(1j * t * a * mm - 0.5 * t**2 * b * ss**2)
         QZ = Q * Z
-        trap = trap - _channels(a, b, ss, t, jnp.real(QZ), jnp.imag(QZ), cv, c1, c2, 1)
+        trap = trap - _channels(a, b, ss, t, QZ, cv, c1, c2, 1)
         lim_u, aff_u = _edge_level(ref, u, a[:, 0], b[:, 0], ng, eg, vg, m, s)
         return (trap, lim + lim_u, aff + aff_u), None
 
@@ -1313,10 +1482,10 @@ def _dense_sums(ref, design, aux, pre, m, s):
                 PW = h * (w - z)[:, None]  # P (W - Z): the reference factor is h itself
             else:
                 PW = h * w[:, None]
-            acc = acc + _channels(x, x2, sj_, t, jnp.real(PW), jnp.imag(PW), a0, a1, a2, 0)
+            acc = acc + _channels(x, x2, sj_, t, PW, a0, a1, a2, 0)
             if kind == "plugin":
                 QZ = e * z[:, None]
-                acc = acc - _channels(x, 0.0, sj_, t, jnp.real(QZ), jnp.imag(QZ), a0, a1, a2, 0)
+                acc = acc - _channels(x, 0.0, sj_, t, QZ, a0, a1, a2, 0)
             return (h * r * gk, e * r, gk * g2, acc), None
 
         ones = jnp.ones((n, pb), pre.WT.dtype)
@@ -1328,33 +1497,39 @@ def _dense_sums(ref, design, aux, pre, m, s):
     trap = out.transpose(1, 0, 2).reshape(6, nb * pb)[:, :p]
     if kind == "null":
         # the "- 1" of (h - 1): every row's weight, the same for every column
-        trap = trap.at[0].add(-(cv @ pre.sum_re))
+        trap = trap.at[0].add(-_re_dot(pre.sum_re, cv))
     M0, E0, V0, M1, M2, E1 = pre.mom
     lim, aff = _edge(ref, M0, M1, M2, E0, E1, V0, jnp.zeros_like(m), m, s)
     return trap, lim, aff
 
 
-def _spectral_terms(ref, design, aux, pre, m, s):
+def _spectral_terms(ref, design, aux, pre, m, s, rate=True):
     """`sum_i s_i E A(eta_i + xt_ij b + o'_i)` for each column at `b ~ N(m, s^2)` up to a
     per-column constant, with its (m, s)-derivatives: `(val, d_m, d_s, d_mm, d_ms,
-    d_ss)`, (6, p). The constant is the reference's off-support contribution and cancels
+    d_ss)`, (6, p), plus the rows' rate term `sum_i E w_i e^{eta_i + ...}` when there is
+    one (and `rate`). The constant is the reference's off-support contribution and cancels
     against `terms(0, 0)`, the null. `pre` is `_prepare`'s first output for the same
     reference and design."""
     if isinstance(pre, EntryPre):
         trap, lim, aff = _dense_sums(ref, design, aux, pre, m, s)
+        closed = pre.closed
     elif isinstance(pre, SparseEntryPre):
         trap, lim, aff = _entry_sums(ref, design, pre, aux, m, s)
-        return _finish(trap, lim, aff, aux.wq[0]) + _closed_terms(ref, pre.level.closed, m, s)
+        closed = pre.level.closed
     else:
         trap, lim, aff = _level_sums(ref, pre, aux, m, s)
-    return _finish(trap, lim, aff, aux.wq[0]) + _closed_terms(ref, pre.closed, m, s)
+        closed = pre.closed
+    T = _finish(trap, lim, aff, aux.wq[0]) + _closed_terms(ref, closed, m, s)
+    if rate and pre.expo is not None:
+        T = T + _exposure_terms(design, pre.expo, m, s)
+    return T
 
 
 def _coarsen(aux, pre):
     """The same sums on the ladder rung below: every other node (`ntau = 2^k + 1`, so
     both endpoints stay), trapezoid weights doubled."""
-    aux_c = SpectralAux(
-        aux.y, aux.phi[:, ::2], aux.V, aux.tau[::2], 2.0 * aux.wq[::2], aux.psi[::2]
+    aux_c = aux._replace(
+        phi=aux.phi[:, ::2], tau=aux.tau[::2], wq=2.0 * aux.wq[::2], psi=aux.psi[::2]
     )
     if isinstance(pre, EntryPre):
         pre_c = pre._replace(
@@ -1381,9 +1556,10 @@ def _grid_error(ref, design, aux, pre, m, s):
     falls back to `d1` itself where the rungs are not yet converging (`d1 >= d2`)."""
     aux_1, pre_1 = _coarsen(aux, pre)
     aux_2, pre_2 = _coarsen(aux_1, pre_1)
-    fine = _spectral_terms(ref, design, aux, pre, m, s)
-    T1 = _spectral_terms(ref, design, aux_1, pre_1, m, s)
-    T2 = _spectral_terms(ref, design, aux_2, pre_2, m, s)
+    # the rate term has no grid: it would only add its roundoff to the rung differences
+    fine = _spectral_terms(ref, design, aux, pre, m, s, rate=False)
+    T1 = _spectral_terms(ref, design, aux_1, pre_1, m, s, rate=False)
+    T2 = _spectral_terms(ref, design, aux_2, pre_2, m, s, rate=False)
     d1 = jnp.abs(fine - T1)
     d2 = jnp.abs(T1 - T2)
     ratio = jnp.where(d2 > 0.0, jnp.minimum(d1 / jnp.where(d2 > 0.0, d2, 1.0), 1.0), 1.0)
@@ -1455,6 +1631,8 @@ def _newton_solve(ref, design, aux, pre, ytil, base, prior_variance, m0, s0, n_i
     # as a decrease (each rejected trial is a full evaluation, a pass over X when dense).
     # The 2-cycle it guards against loses O(1) nats per step, far above this floor.
     noise = 1e-12 * (1.0 + jnp.sum(_scale_abs(base, aux.y, aux.phi.shape[0])))
+    if pre.expo is not None:
+        noise = noise + 1e-12 * pre.expo.total
 
     def terms(m, s):
         return _spectral_terms(ref, design, aux, pre, m, s)
@@ -1833,8 +2011,8 @@ def cheb_error(design, aux, wabs, m, s):
     at each frequency under the channel's weight, weighted by `wabs_k = sum_i (|W_ik| +
     |Z_ik|)` and summed over the grid. The reference phase `e^{i t x m}` has the same
     content as `h` without the Gaussian factor, so `h`'s tails cover it. Cost O(N p
-    ntau), no n."""
-    cv, c1, c2 = _weights(aux.tau, aux.wq, aux.psi)
+    ntau), no n. The weights enter by magnitude (a complex kernel's included)."""
+    cv, c1, c2 = (jnp.abs(w) for w in _weights(aux.tau, aux.wq, aux.psi))
     C = _cheb_matrix(design.theta)
     N = design.theta.shape[0]
     mid, half = _mid_half(design)
@@ -1923,8 +2101,8 @@ def _cheb_within(err, s, tol):
 # ----------------------------------------------------------------------------------------
 
 
-@partial(jax.jit, static_argnames=("base", "ref"))
-def row_terms(ref, aux, eta, v, base=Bernoulli()):
+@partial(jax.jit, static_argnames=("base", "ref", "rate"))
+def row_terms(ref, aux, eta, v, base=Bernoulli(), rate=True):
     """Per-row `(E ll, E grad, E curvature)` (each (n,)) at linear predictor
     `eta_i + u_i + o_i`, with `u_i ~ N(0, v_i)` a Gaussian factor's own spread and `o_i`
     the zero-mean offset whose CF is `aux.phi` (any law: point, Gaussian, the effects'
@@ -1933,9 +2111,11 @@ def row_terms(ref, aux, eta, v, base=Bernoulli()):
     `exp(-t^2 v_i / 2)`, and the eta-derivatives multiply the integrand by `i t`.
 
     Against the reference's closed form at rest, as in `spectral_null_loglik`: the point
-    mass at eta under the logistic cumulant (null and plug-in references; the value's
+    mass at eta under the rows' cumulant (null and plug-in references; the value's
     t = 0 limit is `-V/2`, the derivatives' is 0) or `N(eta, V)` under the probit mixture
-    (gaussian reference; no limit term)."""
+    (gaussian reference; no limit term). A rate term `- w e^eta` adds its closed form
+    `exp(eta + v/2 + log_exposure)` to all three (unless `rate` is False)."""
+    _check_cumulant(ref, base)
     eta = jnp.asarray(eta)
     n = aux.phi.shape[0]
     y, comps = _components(base, aux.y, n)
@@ -1947,9 +2127,8 @@ def row_terms(ref, aux, eta, v, base=Bernoulli()):
     for s, c in comps:  # the row is y eta - sum_r s_r A(eta + c_r)
         z = eta if c is None else eta + c
         phase = jnp.exp(1j * aux.tau[None, :] * z[:, None])
-        if ref.logistic:
-            sig = jax.nn.sigmoid(z)
-            A0, A1, A2 = jax.nn.softplus(z), sig, sig * (1.0 - sig)
+        if not ref.gaussian:
+            A0, A1, A2 = _cumulant_derivs(ref.cumulant, z)
             R = (Phi - 1.0) * phase
             lim0 = -0.5 * Vt
         else:
@@ -1958,9 +2137,12 @@ def row_terms(ref, aux, eta, v, base=Bernoulli()):
             A0, A1, A2 = G[0], G[1], G[3]
             R = (Phi - jnp.exp(-0.5 * Vt[:, None] * t2)) * phase
             lim0 = 0.0
-        ll = ll - s * (A0 - (jnp.real(R) @ cv + aux.wq[0] * lim0) / jnp.pi)
-        grad = grad - s * (A1 - (-jnp.imag(R) @ c1) / jnp.pi)
-        curv = curv + s * (A2 - (-jnp.real(R) @ c2) / jnp.pi)
+        ll = ll - s * (A0 - (_re_dot(R, cv) + aux.wq[0] * lim0) / jnp.pi)
+        grad = grad - s * (A1 - (-_im_dot(R, c1)) / jnp.pi)
+        curv = curv + s * (A2 - (-_re_dot(R, c2)) / jnp.pi)
+    if rate and aux.log_exposure is not None:
+        ex = jnp.exp(eta + 0.5 * v + aux.log_exposure)
+        ll, grad, curv = ll - ex, grad - ex, curv + ex
     return ll, grad, curv
 
 
@@ -1968,13 +2150,15 @@ def row_terms_error(ref, aux, eta, v, base=Bernoulli()):
     """Estimated aliasing of `row_terms` on this rung (3, n), from the two rungs below:
     `d1 min(1, d1 / d2)`, as `_grid_error` estimates the effect kernel's."""
     def coarse(a):
-        return SpectralAux(a.y, a.phi[:, ::2], a.V, a.tau[::2], 2.0 * a.wq[::2], a.psi[::2])
+        return a._replace(phi=a.phi[:, ::2], tau=a.tau[::2], wq=2.0 * a.wq[::2],
+                          psi=a.psi[::2])
 
     a1 = coarse(aux)
     a2 = coarse(a1)
-    T0 = jnp.stack(row_terms(ref, aux, eta, v, base))
-    T1 = jnp.stack(row_terms(ref, a1, eta, v, base))
-    T2 = jnp.stack(row_terms(ref, a2, eta, v, base))
+    # the rate term has no grid (and would only add its roundoff to the differences)
+    T0 = jnp.stack(row_terms(ref, aux, eta, v, base, rate=False))
+    T1 = jnp.stack(row_terms(ref, a1, eta, v, base, rate=False))
+    T2 = jnp.stack(row_terms(ref, a2, eta, v, base, rate=False))
     d1, d2 = jnp.abs(T0 - T1), jnp.abs(T1 - T2)
     ratio = jnp.where(d2 > 0.0, jnp.minimum(d1 / jnp.where(d2 > 0.0, d2, 1.0), 1.0), 1.0)
     return d1 * ratio
@@ -1983,9 +2167,11 @@ def row_terms_error(ref, aux, eta, v, base=Bernoulli()):
 def spectral_null_loglik(aux, offset, base=Bernoulli(), ref=Reference()):
     """`sum_i [y_i eta_i - s_i E A(eta_i + o'_i)]` at b = 0 (the null the kernel's log BF
     is measured against), by the Fourier identity against a closed-form reference at
-    rest: the point mass at the mean under the logistic cumulant (null and plug-in
+    rest: the point mass at the mean under the rows' cumulant (null and plug-in
     references; the limit at t = 0 is `-V/2`), or `N(eta, V)` under the probit mixture
-    (gaussian reference; the residual is O(t^3) at 0)."""
+    (gaussian reference; the residual is O(t^3) at 0). A rate term adds `- sum_i
+    exp(eta_i + log_exposure_i)`."""
+    _check_cumulant(ref, base)
     offset = jnp.asarray(offset)
     n = aux.phi.shape[0]
     y, comps = _components(base, aux.y, n)
@@ -1994,19 +2180,21 @@ def spectral_null_loglik(aux, offset, base=Bernoulli(), ref=Reference()):
     for s, c in comps:
         z = offset if c is None else offset + c
         phase = jnp.exp(1j * aux.tau[None, :] * z[:, None])
-        if ref.logistic:
-            resid = jnp.real((aux.phi - 1.0) * phase)
-            corr = (resid @ cv + aux.wq[0] * (-0.5 * aux.V)) / jnp.pi  # A - E A
-            ref_val = jax.nn.softplus(z)
+        if not ref.gaussian:
+            resid = (aux.phi - 1.0) * phase
+            corr = (_re_dot(resid, cv) + aux.wq[0] * (-0.5 * aux.V)) / jnp.pi  # A - E A
+            ref_val = _cumulant_derivs(ref.cumulant, z)[0]
         else:
             gamma = jnp.exp(-0.5 * aux.V[:, None] * aux.tau[None, :] ** 2)
-            resid = jnp.real((aux.phi - gamma) * phase)
-            corr = (resid @ cv) / jnp.pi
+            resid = (aux.phi - gamma) * phase
+            corr = _re_dot(resid, cv) / jnp.pi
             ref_val = _gauss_channels(
                 ref.order, z, aux.V, jnp.zeros_like(z), jnp.zeros_like(z),
                 jnp.zeros_like(z), jnp.ones_like(z),
             )[0]
         total = total - jnp.sum(s * (ref_val - corr))
+    if aux.log_exposure is not None:
+        total = total - jnp.sum(jnp.exp(offset + aux.log_exposure))
     return total
 
 
@@ -2052,8 +2240,9 @@ class CharFnSpectral(CharFnOffset):
     log BF and the fixed point) a rung must meet.
 
     The effect updates and the shared intercept both run through `glm_spectral_ser`
-    (`glm._spectral_solve`), on the dyadic grid ladder. Logistic / Binomial base only;
-    shared or null intercept.
+    (`glm._spectral_solve`), on the dyadic grid ladder. Rows of the logistic cumulant
+    (Bernoulli / Binomial and the shifted-softplus families) or the cloglog one (`Cloglog`,
+    `HazardRows`; null or plug-in reference); shared or null intercept.
 
     `offset_law` is the law of the other effects' offset the Fourier sum integrates, the
     three Q2 methods of the paper in one kernel, differing only in `phi`:
@@ -2109,18 +2298,48 @@ class CharFnSpectral(CharFnOffset):
 
     def validate(self, base):
         # the kernel integrates any row of the form y eta - sum_r s_r A(eta + c_r)
-        # (`ResponseModel.softplus_terms`): the logistic base, the two-group marginal, the
-        # proportional-odds row
+        # - w e^eta (`ResponseModel.softplus_terms`, `exposure`), A the logistic
+        # cumulant (Bernoulli, the two-group marginal, the proportional-odds row) or the
+        # cloglog one (`mellin`: cloglog binary rows, censored hazards rows)
         if not base.softplus_rows:
             raise TypeError(
-                "CharFnSpectral supports responses whose rows are shifted logistic "
-                "cumulants (`softplus_rows`: Bernoulli / Binomial / NegativeBinomial, "
-                f"TwoGroupMarginal, ProportionalOdds); got {type(base).__name__}."
+                "CharFnSpectral supports responses whose rows are shifted logistic or "
+                "cloglog cumulants (`softplus_rows`: Bernoulli / Binomial / "
+                "NegativeBinomial, TwoGroupMarginal, ProportionalOdds, Cloglog, "
+                f"HazardRows); got {type(base).__name__}."
             )
+        self.ref_for(base)  # validates the reference against the rows' cumulant
 
     @property
     def ref(self) -> Reference:
+        """The reference under the logistic cumulant; `ref_for(base)` for any rows."""
         return Reference(self.reference, self.mixture_order)
+
+    def ref_for(self, base) -> Reference:
+        """The reference for `base`'s rows: the configured kind under their cumulant."""
+        return Reference(self.reference, self.mixture_order, cumulant_of(base))
+
+    def log_exposure(self, base, y, X, effects, V0, offset_var=0.0, colmean=None):
+        """`SpectralAux.log_exposure` (n,) for the rows' rate term, or None: `log w_i`
+        (`ResponseModel.exposure`) plus the zero-mean offset's log-MGF under the law the
+        CF uses (0 at the point law, `V_i / 2` at the Gaussian one, the effects' exact
+        mixture MGF times `exp(offset_var / 2)` at the mixture law)."""
+        lw = base.exposure(y)
+        if lw is None:
+            return None
+        lw = jnp.asarray(lw, dtype=jnp.float64)
+        if self.offset_law == "point":
+            return lw
+        if self.offset_law == "gaussian":
+            return lw + 0.5 * V0
+        n = X.shape[0]
+        if isinstance(X, jsparse.BCOO):
+            logk = log_kappa_sparse(X, [tuple(e) for e in effects], offset_var=offset_var,
+                                    colmean=colmean)
+        else:
+            logk = log_kappa_dense([(X,) + tuple(e) for e in effects], n,
+                                   offset_var=offset_var)
+        return lw + logk
 
     def design(self, X, colmean=None):
         """Cached kernel design for `X`: the two-level split when every column takes at
@@ -2145,7 +2364,7 @@ class CharFnSpectral(CharFnOffset):
         `(alpha, mu, var)` over the shared design `X`; `law = (m, v)` is the updated
         effect's current (or trial) posterior, used only to size the grid. `ntau` pins a
         rung of the ladder (the engine's refit); None sizes it from the reach."""
-        ref = self.ref
+        ref = self.ref_for(base)
         Tmax = ref.tail_Tmax(self.tol)
         n = X.shape[0]
         memo = self._memo()
@@ -2170,17 +2389,19 @@ class CharFnSpectral(CharFnOffset):
             ntau = spectral_ntau(reach, Tmax, ref.pad(self.tol), self.safety)
         ntau = self._ratchet.apply(ladder_ntau(ntau), 1 << 14)
         tau, wq, psi = ref.grid(Tmax, ntau)
+        lex = self.log_exposure(base, y, X, effects, V0, offset_var, colmean)
         if self.offset_law == "gaussian":
             phi = jnp.exp(-0.5 * V0[:, None] * tau[None, :] ** 2).astype(jnp.complex128)
-            return SpectralAux(y, phi, V0, tau, wq, psi)
+            return SpectralAux(y, phi, V0, tau, wq, psi, lex)
         if self.offset_law == "point":
             # the plug-in: every offset (the effects' AND the intercept's) at its mean
             zero = jnp.zeros(n)
-            return SpectralAux(y, jnp.ones((n, tau.shape[0]), jnp.complex128), zero, tau, wq, psi)
+            return SpectralAux(y, jnp.ones((n, tau.shape[0]), jnp.complex128), zero, tau, wq,
+                               psi, lex)
         phi, V = self.mixture_cf(base, y, X, effects, design, tau, wq, psi,
                                  offset_var=offset_var, colmean=colmean, keys=keys,
                                  cache=memo)
-        return SpectralAux(y, phi, V, tau, wq, psi)
+        return SpectralAux(y, phi, V, tau, wq, psi, lex)
 
     def mixture_cf(self, base, y, X, effects, design, tau, wq, psi, offset_var=0.0,
                    colmean=None, keys=None, cache=None):
@@ -2258,7 +2479,7 @@ class CharFnSpectral(CharFnOffset):
         whose tail bound, weighted by how the kernel and the null read `phi` (`sum_i s_i`
         rows, each frequency's value / score / Price weight at the widest column), is
         within `cheb_tol`; the exact feature scan past the ladder."""
-        cv, c1, c2 = _weights(tau, wq, psi)
+        cv, c1, c2 = (jnp.abs(w) for w in _weights(tau, wq, psi))
         n = design.Xb.shape[1]
         ns = float(jnp.sum(_scale_abs(base, y, n)))
         U = float(jnp.max(_umax(design)))

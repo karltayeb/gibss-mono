@@ -31,6 +31,7 @@ from .response import (
     Adjusted,
     Bernoulli,
     Binomial,
+    Cloglog,
     Compress,
     CompressSelfNorm,
     Gaussian,
@@ -57,6 +58,10 @@ __all__ = ["PRESETS", "fit_glm_susie"]
 _FAMILIES = {
     "logistic": Bernoulli(),
     "binomial": Binomial(),  # y_i successes in trials_i; pass trials= (selects it by default)
+    # complementary log-log link, P(y = 1) = 1 - exp(-e^eta): the grouped-time proportional
+    # hazards model of an event by a fixed time; with trials=, y_i successes in n_i trials.
+    # Exact under offset_integration='cf_spectral' (the Mellin kernel, `mellin`)
+    "cloglog": Cloglog(),
     # counts with a plug-in dispersion r (size): estimated under the null model unless
     # dispersion= is given; the logistic cumulant at eta - log r, so every logistic scheme
     # applies (see response.NegativeBinomial / negbin)
@@ -403,10 +408,10 @@ def _resolve(cfg):
                     f"offset_integration={integ!r} is a Q2 update; it needs "
                     "variational_family='gaussian'."
                 )
-            if not isinstance(base, Bernoulli):
+            if not isinstance(base, (Bernoulli, Cloglog)):
                 raise ValueError(
-                    f"offset_integration={integ!r} needs the logistic family (the "
-                    f"logistic Fourier kernel); got family={fam!r}."
+                    f"offset_integration={integ!r} needs the logistic or cloglog family "
+                    f"(their Fourier kernels); got family={fam!r}."
                 )
             if cfg["intercept"] == "profiled":
                 raise ValueError(
@@ -807,11 +812,11 @@ def fit_glm_susie(
         raise ValueError(
             "family='binomial' needs trials= (per-row trial counts n_i; y_i are the successes)."
         )
-    if trials is not None and not isinstance(base, Binomial):
+    if trials is not None and not isinstance(base, (Binomial, Cloglog)):
         raise ValueError(
             f"trials= is the Binomial trial count, but the resolved family is "
             f"{type(base).__name__}; use family='binomial' (the default when trials= is "
-            f"given) or drop trials=."
+            f"given) or family='cloglog', or drop trials=."
         )
 
     if random_intercept:

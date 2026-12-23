@@ -49,6 +49,7 @@ import jax
 import jax.numpy as jnp
 
 from .cf_offset import CharFnOffset
+from .cf_spectral import cumulant_of
 from .linear import is_bcoo
 from .poisson_offset import (
     log_kappa_dense,
@@ -59,6 +60,7 @@ from .poisson_offset import (
 from .response import (
     Bernoulli,
     Binomial,
+    Cloglog,
     Compress,
     CompressSelfNorm,
     Gaussian,
@@ -103,6 +105,12 @@ def _base_measure(base: ResponseModel, y) -> float:
         return float(jnp.sum(gl(n + 1.0) - gl(y + 1.0) - gl(n - y + 1.0)))
     if isinstance(base, NegativeBinomial):  # before Bernoulli: it subclasses it too
         return float(NegativeBinomial.base_measure(y[0], y[1]))
+    if isinstance(base, Cloglog):
+        if not isinstance(y, tuple):
+            return 0.0
+        y, n = jnp.asarray(y[0]), jnp.asarray(y[1])
+        gl = jax.scipy.special.gammaln
+        return float(jnp.sum(gl(n + 1.0) - gl(y + 1.0) - gl(n - y + 1.0)))
     y = jnp.asarray(y)
     if isinstance(base, Bernoulli):
         return 0.0
@@ -284,6 +292,10 @@ def compute_elbo(
         # function -- a closed-form Gaussian-mixture MGF (Q2) or an exact node-weighted sum
         # over the free-form quadrature law (Q1). No Chebyshev/GH peel, so no order/M error.
         ll = _poisson_expected_ll(data, state, eta, is_q1, integrate_b0, intercept_var, ri_var)
+    elif cumulant_of(base) == "cloglog" and not is_q1:
+        # cloglog rows (the Mellin kernel): the spectral null log-likelihood with every
+        # effect under its exact Gaussian-mixture law, the rate term by its closed-form MGF
+        ll = spectral_expected_loglik(data, state, base, y, eta, effects, offset_var)
     elif is_q1:
         # free-form Q1: fold every effect against its TRUE node posterior; when the intercept
         # is shared its free-form q(b0) folds too (include_intercept), else it rides in eta.
@@ -320,6 +332,37 @@ def compute_elbo(
             is_q1=is_q1,
         )
     return elbo
+
+
+def spectral_expected_loglik(data, state, base, y, eta, effects, offset_var, tol=1e-9,
+                             max_ntau=1 << 14):
+    """`sum_i E_q log p(y_i | eta_i)` (eta-free terms dropped) for rows the spectral kernel
+    integrates (`ResponseModel.softplus_rows`), every Gaussian effect under its exact
+    mixture law plus the homogeneous `N(0, offset_var)`: `cf_spectral.spectral_null_loglik`
+    at the predictor mean `eta`. The grid climbs the dyadic ladder until the sum moves by
+    less than `tol` nats between rungs (the rung below is every other node, so the
+    difference is the coarser grid's aliasing)."""
+    from .cf_spectral import CharFnSpectral, spectral_null_loglik  # circular-import guard
+
+    del state
+    sm = CharFnSpectral(offset_law="mixture")
+    colmean = getattr(data, "column_center", None)
+    design = sm.design(data.X, colmean)
+    eff = [(jnp.asarray(e.alpha), jnp.asarray(e.mu), jnp.asarray(e.var)) for e in effects]
+    ref = sm.ref_for(base)
+    zero = jnp.zeros(1)
+    ntau = None
+    while True:
+        aux = sm.build_spectral_aux(base, y, data.X, eff, eta, design, (zero, zero),
+                                    offset_var=offset_var, colmean=colmean, ntau=ntau)
+        fine = float(spectral_null_loglik(aux, eta, base, ref))
+        coarse = aux._replace(phi=aux.phi[:, ::2], tau=aux.tau[::2], wq=2.0 * aux.wq[::2],
+                              psi=aux.psi[::2])
+        diff = abs(fine - float(spectral_null_loglik(coarse, eta, base, ref)))
+        ntau = aux.tau.shape[0]
+        if diff <= tol * (1.0 + abs(fine)) or 2 * (ntau - 1) + 1 > max_ntau:
+            return jnp.asarray(fine)
+        ntau = 2 * (ntau - 1) + 1
 
 
 def _q2_gaussian_pieces(data, state, *, score_intercept=None):

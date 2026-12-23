@@ -78,6 +78,7 @@ from .operators import CenteredOperator, DenseOperator, as_operator
 from .response import (
     Bernoulli,
     Binomial,
+    Cloglog,
     Compress,
     CompressSelfNorm,
     JJEnvelope,
@@ -584,10 +585,11 @@ def _check_trials(data, response):
             "Binomial response needs per-row trial counts: prep_data(X, y, n_trials=...) "
             "(front door: fit_glm_susie(X, y, trials=...))."
         )
-    if has and not isinstance(base, Binomial):
+    if has and not isinstance(base, (Binomial, Cloglog)):
         raise ValueError(
             f"data carries n_trials but the response is {type(base).__name__}; use the "
-            "Binomial response (family='binomial') or drop the trial counts."
+            "Binomial response (family='binomial'), the cloglog one (family='cloglog') or "
+            "drop the trial counts."
         )
     has_r = getattr(data, "dispersion", None) is not None
     if isinstance(base, NegativeBinomial) and not has_r:
@@ -1387,9 +1389,10 @@ def _spectral_factor(data, state, W, inv_tau, m_init, total_mean, offset_var, y=
             colmean=getattr(data, "column_center", None), keys=list(range(len(effects))),
             ntau=ntau,
         )
-        m, V = _spectral_factor_newton(W, total_mean, aux, inv_tau, m, sm.ref, base, 50, 1e-8)
+        ref = sm.ref_for(base)
+        m, V = _spectral_factor_newton(W, total_mean, aux, inv_tau, m, ref, base, 50, 1e-8)
         rv = jnp.sum((W @ V) * W, axis=1)
-        err = row_terms_error(sm.ref, aux, total_mean + W @ m, rv, base)
+        err = row_terms_error(ref, aux, total_mean + W @ m, rv, base)
         ntau_now = aux.tau.shape[0]
         tol = max(sm.alias_tol, 8.0 * 2.2e-16 * ntau_now)
         if float(jnp.max(err)) <= tol:
@@ -2258,7 +2261,7 @@ def _spectral_solve(data, state, keys, offset, design, law, prior_variance, offs
     chosen prior variance, or None when none was chosen."""
     fs = state.family_state
     sm, base = fs.response.smoother, fs.response.base
-    ref = sm.ref
+    ref = sm.ref_for(base)
     others = [
         (state.single_effects[j].alpha, state.single_effects[j].mu,
          state.single_effects[j].var)
@@ -2339,7 +2342,8 @@ def _fit_effect_spectral(data, state, l, offset, prior_variance, y=None, profile
         data, state, keys, offset, design, law, prior_variance,
         _intercept_ov(state) + _ri_var(state), init=init, y=y, profile=profile,
     )
-    null = float(spectral_null_loglik(aux, offset, fs.response.base, sm.ref))
+    base = fs.response.base
+    null = float(spectral_null_loglik(aux, offset, base, sm.ref_for(base)))
     effect = build_ser_state(mu, var, log_bf, kl, prior_variance if pv is None else pv,
                              null_log_marginal=null)
     return effect if profile is None else (effect, pv is not None)

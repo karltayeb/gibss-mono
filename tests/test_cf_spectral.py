@@ -144,7 +144,7 @@ def _brute(Xt, others, eta, s, m, sd, order=None):
 
 
 def _order(ref):
-    return None if ref.logistic else ref.order
+    return ref.order if ref.gaussian else None
 
 
 def _setup(layout, family, ref, seed=0):
