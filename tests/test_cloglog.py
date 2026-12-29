@@ -339,3 +339,24 @@ def test_row_split_matches_the_unsplit_kernel(kind):
         out[split] = (m, v, er, spectral_null_loglik(aux, offset, base, ref))
     for a, b in zip(out[False], out[True]):
         np.testing.assert_allclose(a, b, rtol=1e-10, atol=1e-10)
+
+
+@pytest.mark.parametrize("cumulant", ["logistic", "cloglog"])
+def test_expect_cumulant_cf_law_matches_gauss_hermite(cumulant):
+    """`twogroup.expect_cumulant` under the CF form of a Gaussian offset law (no effects,
+    the per-row variance alone; on the Mellin grid for cloglog) against 80-node GH, at
+    shifts inside the window and far outside it."""
+    from gibss.twogroup import OffsetLaw, expect_cumulant
+
+    rng = np.random.default_rng(2)
+    n = 40
+    X = jnp.asarray(rng.normal(size=(n, 3)))
+    sm = CharFnSpectral()
+    V = 0.8
+    law = OffsetLaw(**sm.sigmoid_law(X, [], sm.design(X), offset_var=V, cumulant=cumulant))
+    c = jnp.asarray(np.r_[np.linspace(-8.0, 8.0, n - 2), 60.0, -80.0])
+    nodes, wts = np.polynomial.hermite.hermgauss(80)
+    gh = OffsetLaw(jnp.sqrt(2.0 * V), jnp.asarray(nodes)[:, None],
+                   jnp.asarray(wts / np.sqrt(np.pi))[:, None])
+    np.testing.assert_allclose(expect_cumulant(law, c, cumulant),
+                               expect_cumulant(gh, c, cumulant), atol=1e-9)

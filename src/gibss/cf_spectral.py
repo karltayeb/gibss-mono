@@ -2626,7 +2626,7 @@ class CharFnSpectral(CharFnOffset):
         factors.
 
         `cumulant="cloglog"` builds the same law on the Mellin kernel's grid, for `E G(z +
-        o)` (`transformation.expect_cumulant`): `cv` and `w1`, `w2` are then complex and
+        o)` (`twogroup.expect_cumulant`): `cv` and `w1`, `w2` are then complex and
         every sum reads `Re` of the weight times the integrand. The logistic-only readers
         (`twogroup.expect_sigmoid`, `expect_marginal`) refuse it."""
         n = X.shape[0]

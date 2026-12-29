@@ -83,6 +83,7 @@ import jax.numpy as jnp
 import numpy as np
 
 from . import glm
+from .cf_spectral import CharFnSpectral
 from .distributions import NormalMixture, PointMass, ash_scale_mixture
 from .engine import (
     GIBSSState,
@@ -96,33 +97,35 @@ from .engine import (
     subtract_message_index_step,
     to_numpy_state_step,
 )
-from .cf_spectral import CharFnSpectral
 from .linear import LinearData, _empty_effect, update_prior_variance_index_step
+from .mellin import cloglog_cumulant
 from .response import Smoothed, TwoGroupMarginal
 
 __all__ = [
-    "TwoGroupData",
-    "TwoGroupFamilyState",
-    "prep_data",
-    "initialize_state",
-    "fit_twogroup_susie",
-    "fit",
-    "compute_Ez",
     "OffsetLaw",
-    "expect_sigmoid",
-    "expect_marginal",
-    "expect_softplus",
-    "compute_elbo",
+    "TwoGroupData",
     "TwoGroupELBO",
+    "TwoGroupFamilyState",
+    "compute_Ez",
+    "compute_elbo",
+    "cumulant_fn",
     "default_response",
-    "offset_rule",
+    "default_schedule",
+    "expect_cumulant",
+    "expect_marginal",
+    "expect_sigmoid",
+    "expect_softplus",
+    "fit",
+    "fit_twogroup_susie",
+    "initialize_state",
     "log_likelihood",
+    "offset_rule",
+    "prep_data",
+    "psi_rest",
+    "update_covariate_blocks_step",
     "update_effect_index_step",
     "update_intercept_step",
     "update_mixture_step",
-    "update_covariate_blocks_step",
-    "psi_rest",
-    "default_schedule",
 ]
 
 
@@ -195,7 +198,7 @@ class TwoGroupFamilyState(glm.GLMFamilyState):
         glm.GLMFamilyState.__post_init__(self)
         base = self.response.base if isinstance(self.response, Smoothed) else self.response
         if not isinstance(base, TwoGroupMarginal):
-            raise ValueError(
+            raise TypeError(
                 f"TwoGroupFamilyState needs a TwoGroupMarginal response (or a "
                 f"Smoothed elaboration of one); got {self.response!r}."
             )
@@ -323,21 +326,42 @@ def expect_marginal(law, z, llr):
 
 
 def _softplus_resid(law, c):
-    """CF form of `E A(c_i + o_i) - A(c_i)` (n,), zero beyond the window `|c| > zmax`."""
+    """CF form of `E A(c_i + o_i) - A(c_i)` (n,), zero beyond the window `|c| > zmax`.
+    The cloglog law's weights `cv` are complex: the real part then comes after the sum."""
     cc = jnp.clip(c, -law.zmax, law.zmax)
-    phase = jnp.exp(1j * law.tau[None, :] * cc[:, None])
-    r = ((jnp.real(phase * (1.0 - law.phi)) @ law.cv) + law.edge) / jnp.pi
+    terms = jnp.exp(1j * law.tau[None, :] * cc[:, None]) * (1.0 - law.phi)
+    s = jnp.real(terms @ law.cv) if jnp.iscomplexobj(law.cv) else jnp.real(terms) @ law.cv
+    r = (s + law.edge) / jnp.pi
     return jnp.where(jnp.abs(c) <= law.zmax, r, 0.0)
 
 
-def expect_softplus(law, c):
-    """`E A(c_i + o_i)` per row under `law` (`OffsetLaw`), `A = softplus`; `c` (n,). The
-    single-cumulant form of `expect_marginal`, for families whose nuisance enters as a
-    shift (the proportional-odds thresholds)."""
+def cumulant_fn(cumulant):
+    """The cumulant A by name: "logistic" (softplus) or "cloglog" (G(z) = z - log(1 -
+    exp(-e^z)), `mellin.cloglog_cumulant`)."""
+    if cumulant == "logistic":
+        return jax.nn.softplus
+    if cumulant == "cloglog":
+        return lambda z: cloglog_cumulant(z)[0]
+    raise ValueError(f"unknown cumulant {cumulant!r}; 'logistic' or 'cloglog'")
+
+
+def expect_cumulant(law, c, cumulant="logistic"):
+    """`E A(c_i + o_i)` per row under `law` (`OffsetLaw`); `c` (n,). A is softplus
+    ("logistic") or the cloglog cumulant G ("cloglog"; the CF form then needs the law
+    built on the Mellin grid, `sigmoid_law(cumulant="cloglog")`). GH form: `sum_k w_k A(c
+    + sd x_k)`; CF form: `A(c)` plus the Fourier residual within the window."""
     c = jnp.asarray(c)
+    A = cumulant_fn(cumulant)
     if law.phi is None:
-        return jnp.sum(law.wts * jax.nn.softplus(c + law.sd * law.nodes), axis=0)
-    return jax.nn.softplus(c) + _softplus_resid(law, c)
+        return jnp.sum(law.wts * A(c + law.sd * law.nodes), axis=0)
+    return A(c) + _softplus_resid(law, c)
+
+
+def expect_softplus(law, c):
+    """`E A(c_i + o_i)`, `A = softplus` (`expect_cumulant`). The single-cumulant form of
+    `expect_marginal`, for families whose nuisance enters as a shift (the
+    proportional-odds thresholds)."""
+    return expect_cumulant(law, c, "logistic")
 
 
 _B0_NODES, _B0_WTS = np.polynomial.hermite.hermgauss(64)

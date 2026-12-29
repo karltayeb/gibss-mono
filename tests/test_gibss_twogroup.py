@@ -169,9 +169,9 @@ def test_compute_elbo_matches_enumeration_and_rises():
     z = rng.random(n) < 1 / (1 + np.exp(-(-1.5 + 2.0 * X[:, 1])))
     bhat = np.where(z, rng.normal(0, 3, n), 0) + rng.normal(size=n)
     se = np.ones(n)
-    kw = dict(f0=PointMass(), f1=Normal(scale=3.0, estimate_scale=True), L=2,
-              response=Smoothed(TwoGroupMarginal(), CharFnSpectral(offset_law="mixture")),
-              nullweight=3.0)
+    kw = {"f0": PointMass(), "f1": Normal(scale=3.0, estimate_scale=True), "L": 2,
+              "response": Smoothed(TwoGroupMarginal(), CharFnSpectral(offset_law="mixture")),
+              "nullweight": 3.0}
     st = _fit(X, bhat, se, max_iter=5, **kw)
     data = TG.prep_data(X, bhat=bhat, se=se)
     br = TG.compute_elbo(data, st, return_breakdown=True)
@@ -366,7 +366,7 @@ def test_invalid_configurations_raise():
     with pytest.raises(ValueError, match="Smoothed"):
         TG.initialize_state(data, response=TwoGroupMarginal(), family_state_kwargs={"kernel": "vi"})
 
-    with pytest.raises(ValueError, match="TwoGroupMarginal"):
+    with pytest.raises(TypeError, match="TwoGroupMarginal"):
         from gibss.response import Bernoulli
         TG.initialize_state(data, response=Bernoulli())
     with pytest.raises(ValueError, match="quadratic"):
@@ -482,10 +482,10 @@ def test_compute_elbo_with_a_block_matches_enumeration():
     from gibss.covariate_blocks import CovariateBlock
 
     X, Zb, bhat, se = _block_sim()
-    n, p = X.shape
-    kw = dict(f0=PointMass(), f1=Normal(scale=3.0, estimate_scale=True), L=2,
-              response=_mixture_response(),
-              covariate_blocks=[CovariateBlock(Zb, "zb", prior_variance=2.0)])
+    _n, p = X.shape
+    kw = {"f0": PointMass(), "f1": Normal(scale=3.0, estimate_scale=True), "L": 2,
+              "response": _mixture_response(),
+              "covariate_blocks": [CovariateBlock(Zb, "zb", prior_variance=2.0)]}
     st = _fit(X, bhat, se, max_iter=4, **kw)
     data = TG.prep_data(X, bhat=bhat, se=se)
     fs = st.family_state
@@ -554,8 +554,8 @@ def test_a_block_with_a_vanishing_prior_is_inert():
     # the prior variances are fixed: the profiled search stops at 1% in sigma^2, so a
     # negligible change can move it along a different path (~1e-6 in PIP)
     X, Zb, bhat, se = _block_sim(seed=4, n=300, p=6)
-    kw = dict(L=2, max_iter=4, response=_mixture_response(),
-              family_state_kwargs={"estimate_prior_variance": False})
+    kw = {"L": 2, "max_iter": 4, "response": _mixture_response(),
+              "family_state_kwargs": {"estimate_prior_variance": False}}
     ref = TG.fit(X, bhat, se, **kw)
     st = TG.fit(X, bhat, se, covariate_blocks=[CovariateBlock(Zb, "zb", prior_variance=1e-10)],
                 **kw)
