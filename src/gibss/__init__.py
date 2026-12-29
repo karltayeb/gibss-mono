@@ -43,6 +43,7 @@ from .lehmann_twogroup import fit_lehmann_twogroup_susie
 from .linear import fit_linear_susie
 from .methods import PRESETS, fit_glm_susie
 from .proportional_odds import fit_proportional_odds_susie
+from .transformation import fit_transformation_susie
 from .twogroup import fit_twogroup_susie
 
 __all__ = [
@@ -56,5 +57,6 @@ __all__ = [
     "fit_lehmann_twogroup_susie",
     "fit_linear_susie",
     "fit_proportional_odds_susie",
+    "fit_transformation_susie",
     "fit_twogroup_susie",
 ]

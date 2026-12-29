@@ -242,6 +242,50 @@ state = PO.fit_proportional_odds_susie(X, scores, n_bins=50, L=5)
 values always share a bin. `offset_law=` picks "gaussian" (default), "point" or
 "mixture", as for the other spectral fits.
 
+### Transformation models
+
+Use [`transformation.py`](./transformation.py) for a continuous, survival or ordinal
+response with any mix of exact and censored rows: `P(Y <= y | x) = F(h(y) - x b)`, with
+`h` a monotone spline and `F` logistic (proportional odds), Gumbel-min (proportional
+hazards), Gumbel-max (reverse-time proportional hazards) or normal (censored normal:
+Tobit, interval regression, cumulative probit). Each row is `Y_i in (lower_i,
+upper_i]`: `lower == upper` is exact, `-inf` / `+inf` mark left / right censoring. `h` is
+a plug-in, re-maximized once per sweep, and absorbs the intercept.
+
+```python
+from gibss import transformation as TM
+
+# survival times t with event indicator d: right-censored where d == 0
+state = TM.fit_transformation_susie(X, t, np.where(d == 1, t, np.inf),
+                                    error="proportional_hazards", L=5)
+# a positive effect moves Y up under every law; for PH the log hazard ratio is -b
+h = TM.predict_h(state, t_grid)
+```
+
+`h(y) = s(g(y))`: the rank map g into [0, 1] (the fit depends on y through its ranks
+only), then a monotone B-spline of `degree=` (6) with `n_interior=` quantile knots (0
+is Bernstein) and an optional `penalty=`. `basis="step"` instead leaves h free at every
+distinct finite endpoint (censored rows only), the saturated h of grouped data; on
+ordinal levels it is cumulative-link regression, proportional odds under the logistic
+law:
+
+```python
+from gibss.monotone_spline import CensoredResponse
+
+r = CensoredResponse.from_ordinal(levels)  # level k -> (k, k + 1]
+state = TM.fit_transformation_susie(X, r.lower, r.upper, error="logistic", basis="step")
+```
+
+The Gumbel laws run on the Poisson kernels when no row needs the cloglog cumulant (exact
+plus right-censored rows for PH), else on the Mellin kernel, whose Fourier sums then run
+over the rows that need it only. The normal law runs on the Gaussian-VI kernel, the
+other effects as one Gaussian (GH over it). `offset_law=` is "mixture" (default),
+"gaussian" (the normal law's default; it has no mixture law) or "point". A mixture fit
+stops on its exact ELBO; gaussian and point fits stop when the effects and h stop moving,
+and never build the mixture law (5-18x faster per sweep on binary X at n = 20000).
+`covariates=Z` adds fixed covariates (no constant column) as a Gaussian factor under a
+diffuse prior; `covariate_blocks=` takes `CovariateBlock`s with their own priors.
+
 ## Family-state customization
 
 Use `family_state_kwargs` to override family-specific initialization defaults such as:
@@ -392,6 +436,9 @@ The default schedules in each family module show those extra pieces.
 - Use `twogroup.fit` for two-group enrichment on `(bhat, se)`.
 - Use `proportional_odds.fit_proportional_odds_susie` for ordinal responses or binned
   rankings.
+- Use `transformation.fit_transformation_susie` for exact or censored responses under a
+  proportional odds, proportional hazards, reverse proportional hazards or censored
+  normal model.
 - Reach for `gibss.legacy.{localjj,globaljj,irls,logistic_localtaylor}` only for
   reference / parity against the generic engine, not for new work.
 

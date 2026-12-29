@@ -1,0 +1,767 @@
+"""Linear transformation-model SuSiE: h(Y) = eta + eps, eta = X b, h a monotone spline.
+
+Model: P(Y_i <= y | x_i) = F(h(y) - eta_i), eps ~ F one of
+
+  * "logistic" (proportional odds),
+  * "gumbel_min" (proportional hazards; e^h is the cumulative baseline hazard, and the log
+    hazard ratio of x is -b),
+  * "gumbel_max" (proportional hazards of -Y: reverse-time proportional hazards),
+  * "normal" (censored normal regression on the h scale; probit for binary rows).
+
+Rows are exact, left-, right- or interval-censored (`monotone_spline.CensoredResponse`,
+Y_i in (L_i, R_i]). A positive effect moves Y up. There is no intercept: h absorbs it.
+h(y) = s(g(y)) with g the rank map of y into [0, 1] and s a monotone B-spline
+(`monotone_spline.Transformation`), or h free at each cut (`StepTransformation`, ordinal
+data); its coefficients theta are a plug-in, the h-step's maximum of the ELBO.
+
+Every row is linear in eta plus shifted cumulants plus an eta-free constant, so the effect
+updates are the existing kernels on per-row aux built from (h_L, h_R):
+
+  * logistic: `response.SoftplusRows` on the logistic CF kernel (`cf_spectral`),
+    y eta - s1 A(eta + c1) - s2 A(eta + c2). An exact row is `(1, 0, -, 2, -h)`.
+  * Gumbel: `response.HazardRows` on the Mellin kernel, y eta - s G(eta + c) - e^{eta +
+    log w}. Gumbel-min runs in eta~ = -eta on the negated design, eta~ = (-X) b, so the
+    effects come out on X unchanged: its rows are Gumbel-max rows at (L, R) -> (-h_R,
+    -h_L). When no row has a G term (exact rows plus right-censored ones
+    for PH, exact plus left-censored for reverse PH) every row is y eta - e^{eta + log w},
+    Poisson regression with offset log w (Aitkin and Clayton), and the effects run on the
+    Poisson kernels instead: no Fourier grid at all.
+  * normal: `response.CensoredNormalRows` on the Gaussian-VI kernel, GH over the
+    Gaussian offset (the normal rows have no CF form, so no mixture law).
+
+Approximations, named:
+
+  1. b per feature: Gaussian VI (the spectral kernel's q(b) = N(m, s^2) per feature, or the
+     Poisson kernel's), the evidence a lower bound.
+  2. Across effects: `offset_law` ("point" gIBSS, "gaussian" gIBSS-GO, "mixture" CAVI in
+     Q2, the default), in the effects and the h-step alike.
+  3. h: a plug-in (no q(theta)), the coordinate maximum of the expected log-likelihood
+     under the fit's offset law after each sweep (`update_h_step`), by projected Newton
+     (`monotone_spline.maximize_h`). The rows' expectations are exact under every law:
+     E A(c + o) and E G(c + o) by the CF identity on the kernel's grid
+     (`CharFnSpectral.sigmoid_law`, `cumulant=`), E e^o by the offset's MGF.
+  4. Convergence (`check_convergence_step`): under the mixture law, the exact ELBO
+     (`compute_elbo`, the exact rows' log h' included) moving less than `elbo_tolerance`
+     over a sweep; under the approximate laws, the effects and h moving less than
+     `skl_tolerance` and `h_tolerance`.
+  5. Init: h at the no-covariate MLE.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field, replace
+from functools import partial
+from typing import Any, NamedTuple
+
+import jax
+import jax.experimental.sparse as jsparse
+import jax.numpy as jnp
+import numpy as np
+
+from . import glm
+from . import twogroup as TG
+from .cf_spectral import CharFnSpectral, _row_bucket, take_matrix_rows
+from .covariate_blocks import CovariateBlock
+from .engine import (
+    GIBSSState,
+    Message,
+    Schedule,
+    add_message_index_step,
+    apply_warm_start,
+    compute_total_skl,
+    covariate_blocks_skl,
+    fit_ibss,
+    fit_ibss_greedy,
+    replace_effect_in_gibss_state,
+    subtract_message_index_step,
+    to_numpy_state_step,
+)
+from .linear import LinearData, _empty_effect, update_prior_variance_index_step
+from .monotone_spline import (
+    CensoredResponse,
+    StepTransformation,
+    Transformation,
+    elementwise_terms,
+    maximize_h,
+)
+from .poisson_offset import PoissonLogNormalOffset, log_kappa_dense, log_kappa_sparse
+from .response import (
+    GH,
+    CensoredNormalRows,
+    HazardRows,
+    LogNormal,
+    Poisson,
+    Smoothed,
+    SoftplusRows,
+    log1mexp,
+)
+
+__all__ = [
+    "ERRORS",
+    "TransformationData",
+    "TransformationFamilyState",
+    "compute_elbo",
+    "default_schedule",
+    "expected_rows",
+    "fit_transformation_susie",
+    "gumbel_rows",
+    "h_law",
+    "initialize_state",
+    "kernel_rows",
+    "logistic_rows",
+    "predict_h",
+    "prep_data",
+    "update_h_step",
+]
+
+ERRORS = ("logistic", "gumbel_min", "gumbel_max", "normal")
+ALIASES = {
+    "probit": "normal",
+    "proportional_odds": "logistic",
+    "proportional_hazards": "gumbel_min",
+    "reverse_proportional_hazards": "gumbel_max",
+}
+
+
+def _error_name(error):
+    e = ALIASES.get(error, error)
+    if e not in ERRORS:
+        raise ValueError(f"unknown error {error!r}; one of {ERRORS} or {sorted(ALIASES)}")
+    return e
+
+
+# ---------------------------------------------------------------- rows from h
+
+
+def logistic_rows(lo, hi, exact, has_lo, has_hi):
+    """`((y, s1, c1, s2, c2), const)`: the logistic rows (`SoftplusRows`) at h_L = lo, h_R
+    = hi (exact rows read lo), and each row's eta-free constant (the exact rows' log h'
+    left out). With A(x) = x + A(-x) every A(h - eta) becomes A(eta - h):
+
+        left      -A(eta - h_R)
+        right     eta - h_L - A(eta - h_L)
+        interval  eta - h_L - A(eta - h_R) - A(eta - h_L) + log(1 - e^{h_L - h_R})
+        exact     eta - h - 2 A(eta - h)
+    """
+    ex = exact > 0
+    iv = (has_lo > 0) & (has_hi > 0) & ~ex
+    y = has_lo
+    s1 = has_hi * (1.0 - exact)
+    s2 = has_lo * (1.0 + exact)
+    c1 = jnp.where(has_hi > 0, -hi, 0.0)
+    c2 = jnp.where(has_lo > 0, -lo, 0.0)
+    gap = log1mexp(jnp.where(iv, hi - lo, 1.0))
+    const = jnp.where(has_lo > 0, -lo, 0.0) + jnp.where(iv, gap, 0.0)
+    return (y, s1, c1, s2, c2), const
+
+
+def gumbel_rows(lo, hi, exact, has_lo, has_hi):
+    """`((y, s, c, log_w), has_rate, const)`: the Gumbel-max rows (`HazardRows`, F(z) =
+    exp(-e^{-z})) at h_L = lo, h_R = hi, with `log_w = -inf` where `has_rate` is 0:
+
+        exact     eta - h - e^{eta - h}                            (1, 0, -, -h)
+        right     log(1 - exp(-e^{eta - h_L}))                      (1, 1, -h_L, -)
+        left      -e^{eta - h_R}                                   (0, 0, -, -h_R)
+        interval  -e^{eta - h_R} + log(1 - exp(-D e^eta)),         (1, 1, log D, -h_R)
+                  D = e^{-h_L} - e^{-h_R}
+
+    using log(1 - exp(-e^z)) = z - G(z); the constants are -h, -h_L, 0 and log D."""
+    ex = exact > 0
+    right = (has_lo > 0) & (has_hi <= 0)
+    left = (has_lo <= 0) & (has_hi > 0)
+    iv = (has_lo > 0) & (has_hi > 0) & ~ex
+    log_d = -lo + log1mexp(jnp.where(iv, hi - lo, 1.0))
+    y = (ex | right | iv).astype(lo.dtype)
+    s = (right | iv).astype(lo.dtype)
+    c = jnp.where(right, -lo, jnp.where(iv, log_d, 0.0))
+    has_rate = (ex | left | iv).astype(lo.dtype)
+    lw = jnp.where(ex, -lo, jnp.where(left | iv, -hi, 0.0))
+    const = jnp.where(ex | right, -lo, jnp.where(iv, log_d, 0.0))
+    log_w = jnp.where(has_rate > 0, lw, -jnp.inf)
+    return (y, s, c, log_w), has_rate, const
+
+
+def kernel_rows(error, h_lo, h_hi, exact, has_lo, has_hi):
+    """The rows in the kernel's frame: logistic as is; Gumbel-max as is; Gumbel-min in eta~
+    = -eta, which maps F_min(h - eta) onto F_max at (-h_R) - eta~ and (-h_L) - eta~, so its
+    rows are the Gumbel-max rows at (L, R) -> (-h_R, -h_L), the masks swapped."""
+    if error == "logistic":
+        return logistic_rows(h_lo, h_hi, exact, has_lo, has_hi)
+    if error == "normal":  # `CensoredNormalRows`: the bounds themselves, no constant
+        return (h_lo, h_hi, exact, has_lo, has_hi), jnp.zeros_like(h_lo)
+    if error == "gumbel_min":
+        return gumbel_rows(-h_hi, -h_lo, exact, has_hi, has_lo)
+    return gumbel_rows(h_lo, h_hi, exact, has_lo, has_hi)
+
+
+def _flip(error, design):
+    """The (has_lo, has_hi) masks in the kernel's frame: Gumbel-min swaps the ends
+    (`kernel_rows`)."""
+    if error == "gumbel_min":
+        return design.has_hi, design.has_lo
+    return design.has_lo, design.has_hi
+
+
+# ---------------------------------------------------------------- the law over eta
+
+
+class HLaw(NamedTuple):
+    """The offset law the h-step and the ELBO average the rows with: `offset`, a
+    `twogroup.OffsetLaw` for the rows' cumulant (GH form with one node at the point law,
+    else the CF form on the kernel's grid), or None when no row has a cumulant; and
+    `log_kappa` (n,), log E e^{o_i}, for the Gumbel rows' rate term. `rows` (k,) or None:
+    the rows `offset` covers (`TransformationData.cf_rows`), None for every row."""
+
+    offset: Any
+    log_kappa: Any
+    rows: Any = None
+
+
+def _cumulant(error):
+    return "logistic" if error == "logistic" else "cloglog"
+
+
+def _point_law():
+    """The plug-in: eta at its mean (one GH node at sd 0)."""
+    return TG.OffsetLaw(jnp.zeros(()), jnp.zeros((1, 1)), jnp.ones((1, 1)))
+
+
+def _gauss_law(var, order):
+    """o_i ~ N(0, var_i) by `order`-node GH."""
+    nodes, wts = np.polynomial.hermite.hermgauss(order)
+    sd = jnp.sqrt(2.0 * jnp.maximum(jnp.asarray(var, dtype=float), 0.0))
+    return TG.OffsetLaw(sd, jnp.asarray(nodes)[:, None],
+                        jnp.asarray(wts / np.sqrt(np.pi))[:, None])
+
+
+def _needs_cumulant(error, design):
+    """Does any row carry a cumulant term? Always for the logistic; for a Gumbel law only
+    when some row is censored on the side that needs G (right for Gumbel-max, left for
+    Gumbel-min, interval for both)."""
+    if error == "logistic":
+        return True
+    if error == "normal":  # integrated by GH, never by a CF law
+        return False
+    has_lo, has_hi = _flip(error, design)
+    right = (has_lo > 0) & (has_hi <= 0)
+    iv = (has_lo > 0) & (has_hi > 0) & ~(design.exact > 0)
+    return bool(jnp.any(right | iv))
+
+
+def h_law(data, state, law_kind=None):
+    """The `HLaw` for the rows under `law_kind` (default: the fit's offset law; the ELBO
+    passes "mixture"): the effects' offset (and the covariate blocks') around their means,
+    with the h-step's cumulant on the matching kernel grid."""
+    fs = state.family_state
+    kind = fs.offset_law if law_kind is None else law_kind
+    n = data.X.shape[0]
+    if fs.error == "normal":
+        return _normal_law(state, kind, n)
+    cumulant = _cumulant(fs.error)
+    need = _needs_cumulant(fs.error, data.design)
+    sm = CharFnSpectral()
+    colmean = getattr(data, "column_center", None)
+    rows = data.cf_rows
+    Xc = data.X if rows is None else data.cf_X  # the rows the CF covers
+    k = Xc.shape[0]
+    take = (lambda a: a) if rows is None else (lambda a: jnp.asarray(a)[rows])
+    if kind == "point":
+        return HLaw(offset=_point_law() if need else None, log_kappa=jnp.zeros(n))
+    if kind == "gaussian":
+        ov = jnp.zeros(n) + jnp.asarray(glm._offset_var(state, True))
+        law = None
+        if need:
+            X0 = jnp.zeros((k, 1))
+            law = TG.OffsetLaw(**sm.sigmoid_law(X0, [], sm.design(X0, None),
+                                                offset_var=take(ov), cumulant=cumulant))
+        return HLaw(offset=law, log_kappa=0.5 * ov, rows=None if rows is None else jnp.asarray(rows))
+    effects = [(jnp.asarray(e.alpha), jnp.asarray(e.mu), jnp.asarray(e.var))
+               for e in state.single_effects]
+    ov = glm._nuisance_var(fs) + TG._blocks_var(fs)
+    # the h-step and the ELBO of one sweep read the same effects: build the law once
+    key = (data, tuple(a for e in effects for a in e))
+    hit = fs.law_memo.get("mixture")
+    if (hit is not None and len(hit[0][1]) == len(key[1]) and hit[0][0] is data
+            and all(a is b for a, b in zip(hit[0][1], key[1]))
+            and np.array_equal(np.asarray(hit[1]), np.asarray(ov))):
+        return hit[2]
+    law = None
+    if need:
+        ov_c = take(ov) if jnp.ndim(ov) >= 1 else ov
+        law = TG.OffsetLaw(**sm.sigmoid_law(Xc, effects, sm.design(Xc, colmean),
+                                            offset_var=ov_c, colmean=colmean,
+                                            cumulant=cumulant))
+    if isinstance(data.X, jsparse.BCOO):
+        logk = log_kappa_sparse(data.X, effects, offset_var=ov, colmean=colmean)
+    else:
+        logk = log_kappa_dense([(data.X,) + e for e in effects], n, offset_var=ov)
+    out = HLaw(offset=law, log_kappa=jnp.zeros(n) + logk,
+               rows=None if rows is None else jnp.asarray(rows))
+    fs.law_memo["mixture"] = (key, ov, out)
+    return out
+
+
+def _normal_law(state, kind, n):
+    """The normal rows' law: GH over the Gaussian offset N(0, V_i) of every effect (the
+    GO law, which the ELBO uses too: E log Phi has no CF form, so the normal fit's ELBO is
+    the GO objective), or one node at the point law."""
+    if kind == "point":
+        return HLaw(offset=_point_law(), log_kappa=jnp.zeros(n))
+    ov = jnp.zeros(n) + jnp.asarray(glm._offset_var(state, True))
+    return HLaw(offset=_gauss_law(ov, NORMAL_GH_ORDER), log_kappa=jnp.zeros(n))
+
+
+# the fixed covariates' prior variance: diffuse on any reasonable covariate scale
+COVARIATE_PRIOR_VARIANCE = 1e6
+
+
+# GH nodes over the Gaussian offset for the normal rows (effect updates, h-step, ELBO)
+NORMAL_GH_ORDER = 20
+
+
+# ---------------------------------------------------------------- expected rows
+
+
+@partial(jax.jit, static_argnums=0)
+def expected_rows(error, h_lo, h_hi, m, law, exact, has_lo, has_hi):
+    """Per row, `E log P(Y_i in (L_i, R_i] | eta_i)` over eta_i = m_i + o_i under the
+    `HLaw` (the exact rows' log h' left out), in the kernel's frame (`m` is eta~'s mean
+    for Gumbel-min): the linear term exactly, each cumulant by `twogroup.expect_cumulant`,
+    the rate term by the offset's MGF; the normal rows by GH over the offset."""
+    if error == "normal":
+        o = law.offset.sd * law.offset.nodes  # (k, n) or (k, 1)
+        ll, _, _ = CensoredNormalRows().terms(
+            m[None, :] + o, (h_lo[None, :], h_hi[None, :], exact, has_lo, has_hi))
+        return jnp.sum(law.offset.wts * ll, axis=0)
+    cumulant = _cumulant(error)
+    if error == "logistic":
+        (y, s1, c1, s2, c2), const = kernel_rows(error, h_lo, h_hi, exact, has_lo, has_hi)
+        return (y * m - s1 * TG.expect_cumulant(law.offset, m + c1, cumulant)
+                - s2 * TG.expect_cumulant(law.offset, m + c2, cumulant) + const)
+    (y, s, c, log_w), has_rate, const = kernel_rows(error, h_lo, h_hi, exact, has_lo, has_hi)
+    val = y * m + const
+    lw = jnp.where(has_rate > 0, log_w, 0.0)
+    val = val - has_rate * jnp.exp(m + lw + law.log_kappa)
+    if law.offset is None:
+        return val
+    if law.rows is None:
+        return val - s * TG.expect_cumulant(law.offset, m + c, cumulant)
+    r = law.rows  # the cumulant only where some row has one; the rest is closed form
+    return val.at[r].add(-s[r] * TG.expect_cumulant(law.offset, (m + c)[r], cumulant))
+
+
+@partial(jax.jit, static_argnums=0)
+def _h_terms(error, h_lo, h_hi, m, law, masks):
+    return elementwise_terms(lambda u, v: expected_rows(error, u, v, m, law, *masks),
+                             h_lo, h_hi)
+
+
+def _row_values(error, design, theta, m, law):
+    theta = jnp.asarray(theta)
+    h_lo, h_hi = design.ends(theta)
+    return expected_rows(error, h_lo, h_hi, m, law, design.exact, design.has_lo,
+                         design.has_hi)
+
+
+# ---------------------------------------------------------------- data and state
+
+
+@dataclass(frozen=True)
+class TransformationData(LinearData):
+    # X (negated for gumbel_min: eta~ = (-X) b, so b needs no flip), column_center, op; `y` is the Poisson
+    # route's event indicator (unused on the spectral route, whose leaf is fs.rows).
+    response: Any = None  # CensoredResponse
+    transformation: Any = None  # monotone_spline.Transformation
+    design: Any = None  # monotone_spline.SplineDesign or StepDesign
+    # the rows with a cumulant term (padded to a bucketed count with rows that have none)
+    # and X at those rows, for the h-step's CF; None when every row has one
+    cf_rows: Any = None
+    cf_X: Any = None
+    # the normal rows (`CensoredNormalRows` aux) the glm kernels read in place of y
+    # (`glm._response_aux`); set per update from the family state
+    response_rows: Any = None
+
+
+def prep_data(X, response, error, transformation, center=None):
+    """Package (X, censored response) for the engine. Gumbel-min fits on -X."""
+    Xk = -X if error == "gumbel_min" else X
+    design = transformation.design(response)
+    rows = kernel_rows(error, jnp.zeros(response.n), jnp.zeros(response.n), design.exact,
+                       design.has_lo, design.has_hi)
+    # the eta coefficient: the Poisson route's response (unused by the normal rows)
+    y = jnp.zeros(response.n) if error == "normal" else rows[0][0]
+    ld = glm.prep_data(Xk, y, center=center)
+    cf_rows = cf_X = None
+    if error not in ("logistic", "normal"):  # every logistic row has a softplus term
+        live = np.asarray(rows[0][1]) != 0.0
+        n = response.n
+        k = _row_bucket(int(live.sum()))
+        if live.any() and k < n:
+            cf_rows = np.sort(np.r_[np.flatnonzero(live),
+                                    np.flatnonzero(~live)[: k - live.sum()]])
+            cf_X = take_matrix_rows(ld.X, cf_rows)
+    return TransformationData(
+        X=ld.X, y=ld.y, obs_variance=ld.obs_variance, column_center=ld.column_center,
+        response=response, transformation=transformation, design=design,
+        cf_rows=cf_rows, cf_X=cf_X)
+
+
+@dataclass(frozen=True, slots=True)
+class TransformationFamilyState(glm.GLMFamilyState):
+    """glm family state + h. `rows` is the spectral route's kernel aux and `glm_offset`
+    the Poisson route's log w, both rebuilt whenever theta moves."""
+
+    error: str = "logistic"
+    route: str = "spectral"  # "spectral" | "poisson"
+    offset_law: str = "mixture"
+    theta: Any = None
+    transformation: Any = None  # monotone_spline.Transformation, for predict_h
+    rows: Any = None
+    estimate_h: bool = True
+    penalty: float = 0.0
+    elbo_tolerance: float = 1e-4
+    elbo_history: list = field(default_factory=list)
+    # the approximate laws' stop (`check_convergence_step`): h moves less than this (and
+    # the posteriors less than `skl_tolerance`); `track_elbo` records the exact ELBO anyway
+    h_tolerance: float = 1e-4
+    track_elbo: bool = False
+    h_iterations: list = field(default_factory=list)
+    # one mixture HLaw per set of effects, shared by the states of a fit (`h_law`)
+    law_memo: dict = field(default_factory=dict, compare=False, repr=False)
+
+    def __post_init__(self):
+        glm.GLMFamilyState.__post_init__(self)
+        if self.intercept != "shared" or self.estimate_intercept or self.intercept_value != 0.0:
+            raise ValueError(
+                "h absorbs the intercept: it stays fixed at 0 (intercept='shared', "
+                "estimate_intercept=False, intercept_value=0).")
+
+
+def _route(error, design):
+    if error == "normal":
+        return "vi"
+    return "poisson" if not _needs_cumulant(error, design) else "spectral"
+
+
+def _response_for(error, route, offset_law):
+    """(response, kernel) per route and law. Spectral: the CF kernel on SoftplusRows or
+    HazardRows. Poisson: the plug-in (point), the lognormal Gaussian-law smoother, or the
+    analytic Q2 CAVI smoother (mixture), as `methods.fit_glm_susie` resolves them. VI
+    (normal rows): GH over the Gaussian offset on the vi kernel (gIBSS-GO), or the
+    plug-in rows on vi_gh (point)."""
+    if route == "vi":
+        if offset_law == "mixture":
+            raise ValueError(
+                "error='normal' integrates the other effects as one Gaussian (offset_law="
+                "'gaussian', gIBSS-GO, the default) or at their mean ('point'): E log Phi "
+                "has no characteristic-function form for the exact mixture law.")
+        if offset_law == "point":
+            return CensoredNormalRows(), "vi_gh"
+        return Smoothed(CensoredNormalRows(), GH(order=NORMAL_GH_ORDER)), "vi"
+    if route == "spectral":
+        base = SoftplusRows() if error == "logistic" else HazardRows()
+        return Smoothed(base, CharFnSpectral(offset_law=offset_law)), None
+    if offset_law == "point":
+        return Poisson(), "quad"
+    if offset_law == "gaussian":
+        return Smoothed(Poisson(), LogNormal()), "quad"
+    return Smoothed(Poisson(), PoissonLogNormalOffset()), "vi_gh"
+
+
+def _with_h(fs, data, theta):
+    """`fs` at coefficients theta: the kernel rows (spectral) or log w (Poisson)."""
+    d = data.design
+    theta = jnp.asarray(theta)
+    rows = kernel_rows(fs.error, *d.ends(theta), d.exact, d.has_lo, d.has_hi)
+    if fs.route in ("spectral", "vi"):
+        return replace(fs, theta=theta, rows=rows[0])
+    return replace(fs, theta=theta, glm_offset=rows[0][3])
+
+
+def _z(state):
+    """The posterior-mean predictor (kernel frame), without the rows' shifts: the Poisson
+    route's `glm_offset` is log w, part of the rows, so it comes back out of `psi_rest`."""
+    fs = state.family_state
+    return fs.intercept_value + TG.psi_rest(state) - fs.glm_offset
+
+
+# ---------------------------------------------------------------- engine steps
+
+
+def _maximize(data, fs, m, law):
+    d = data.design
+    masks = (d.exact, d.has_lo, d.has_hi)
+    m = jnp.asarray(m)
+    return maximize_h(d, lambda a, b: _h_terms(fs.error, a, b, m, law, masks), fs.theta,
+                      penalty=fs.penalty)
+
+
+def update_h_step(data, state):
+    """theta at the coordinate maximum of `sum_i E log P(Y_i | eta_i) + sum_exact log h'`
+    under the fit's offset law, the effects fixed; then the rows rebuilt."""
+    fs = state.family_state
+    if not fs.estimate_h:
+        return state
+    fit = maximize_h_at(data, state)
+    fs = _with_h(fs, data, fit.theta)
+    fs = replace(fs, h_iterations=list(fs.h_iterations) + [fit.iterations])
+    return replace(state, family_state=fs)
+
+
+def maximize_h_at(data, state, law_kind=None):
+    """The h-step's `monotone_spline.HFit` at the current effects."""
+    return _maximize(data, state.family_state, _z(state), h_law(data, state, law_kind))
+
+
+def update_effect_index_step(data, l, state):
+    """The effect's CAVI update: the spectral kernel on the rows, or the Poisson route's
+    glm update (event indicators, offset log w); then its prior variance."""
+    fs = state.family_state
+    if fs.route == "poisson":
+        return glm.update_effect_index_step(data, l, state)
+    if fs.route == "vi":  # the glm vi kernel on the current rows
+        return glm.update_effect_index_step(replace(data, response_rows=fs.rows), l, state)
+    effect = state.single_effects[l]
+    offset = glm._effect_offset(fs, state)
+    profile = glm.profile_spec(fs)
+    out = glm._fit_effect_spectral(data, state, l, offset, effect.prior_variance,
+                                   y=fs.rows, profile=profile)
+    new_effect, profiled = out if profile is not None else (out, False)
+    state = replace_effect_in_gibss_state(state, l, new_effect)
+    if profiled:
+        return state
+    return update_prior_variance_index_step(data, l, state)
+
+
+def update_covariate_blocks_step(data, state):
+    """Each covariate block's Gaussian factor given everything else (`glm.
+    estimate_covariate_blocks_step`) on the route's current rows: the spectral kernel's
+    rows, the normal rows on the vi kernel, the Poisson route's events with offset log w."""
+    fs = state.family_state
+    if not fs.covariate_blocks:
+        return state
+    if fs.route == "spectral":
+        return glm.estimate_covariate_blocks_step(data, state, y=fs.rows)
+    if fs.route == "vi":
+        return glm.estimate_covariate_blocks_step(replace(data, response_rows=fs.rows), state)
+    return glm.estimate_covariate_blocks_step(data, state)
+
+
+def compute_elbo(data, state):
+    """The ELBO at the current h,
+
+        F = sum_i E_q log P(Y_i in (L_i, R_i] | h, eta_i) + sum_{i exact} log h'(y_i)
+            - sum_l KL(q_l || g_l) - sum_b KL(q_b || g_b),
+
+    every effect under its exact Gaussian-mixture law whatever law the fit used: a lower
+    bound on the log-likelihood of the censored response at h (log h' includes the map's
+    log g', so it is the density of y on its own scale)."""
+    fs = state.family_state
+    law = h_law(data, state, "mixture")
+    ll = float(jnp.sum(_row_values(fs.error, data.design, fs.theta, _z(state), law)))
+    ll += float(data.design.log_jacobian(jnp.asarray(fs.theta)))
+    kl = float(sum(float(e.kl) for e in state.single_effects))
+    kl += float(sum(float(b.kl) for b in fs.covariate_blocks))
+    return ll - kl
+
+
+def _exact_law(fs):
+    """Does the fit integrate the exact model (the mixture law, CAVI in Q2)? The normal
+    rows have no mixture law."""
+    return fs.offset_law == "mixture" and fs.error != "normal"
+
+
+def check_convergence_step(data, prev_state, state):
+    """The exact model (mixture law): stop when a sweep moves the ELBO (`compute_elbo`,
+    which shares the h-step's law) by less than `elbo_tolerance`. The approximate laws
+    (gaussian, point; every normal fit) do not ascend one fixed objective, and the exact
+    ELBO would cost the mixture CF they avoid: stop when the effects' posteriors (the
+    full SKL between the sweep's start and end) move by less than `skl_tolerance` and h
+    by less than `h_tolerance`. `track_elbo` records the exact ELBO under those laws too
+    (a diagnostic; it builds the mixture law every sweep)."""
+    fs = state.family_state
+    if _exact_law(fs) or fs.track_elbo:
+        fs = replace(fs, elbo_history=list(fs.elbo_history) + [compute_elbo(data, state)])
+        state = replace(state, family_state=fs)
+    if _exact_law(fs):
+        hist = fs.elbo_history
+        if len(hist) >= 2 and abs(hist[-1] - hist[-2]) < fs.elbo_tolerance:
+            return replace(state, converged=True)
+        return state
+    skl = float(compute_total_skl(state, prev_state)
+                + covariate_blocks_skl(state, prev_state))
+    dh = float(np.max(np.abs(np.asarray(fs.theta)
+                             - np.asarray(prev_state.family_state.theta))))
+    state = replace(state, family_state=replace(fs, skl_history=list(fs.skl_history) + [skl]))
+    if skl < fs.skl_tolerance and dh < fs.h_tolerance:
+        return replace(state, converged=True)
+    return state
+
+
+
+def default_schedule() -> Schedule:
+    return Schedule(
+        effect_update=(
+            subtract_message_index_step,
+            update_effect_index_step,
+            add_message_index_step,
+        ),
+        after_sweep=(update_covariate_blocks_step, update_h_step),
+        check_convergence=check_convergence_step,
+        after_fit=(to_numpy_state_step,),
+    )
+
+
+def initialize_state(data, error, L=1, offset_law="mixture", family_state_kwargs=None,
+                     prior_variance=1.0, route=None):
+    """Engine state with h at the no-covariate MLE (the h-step at eta = 0). `route`
+    overrides the kernel choice ("spectral" runs Gumbel rows without a G term on the
+    Mellin kernel anyway: the same model, for checks)."""
+    p = data.X.shape[1]
+    n = data.X.shape[0]
+    route = _route(error, data.design) if route is None else route
+    response, kernel = _response_for(error, route, offset_law)
+    kw = {
+        "response": response,
+        "error": error,
+        "route": route,
+        "offset_law": offset_law,
+        "intercept": "shared",
+        "estimate_intercept": False,
+        "intercept_value": 0.0,
+        "intercept_var": 0.0,
+        # the Poisson kernels default to the E[b^2] step, which crawls like 1/k toward a
+        # null effect's sigma^2 = 0; the profiled step reaches it at once (the spectral
+        # kernel profiles by default)
+        **({} if kernel is None else {"kernel": kernel, "prior_variance_method": "profile"}),
+        **({} if family_state_kwargs is None else dict(family_state_kwargs)),
+    }
+    tr = data.transformation
+    theta0 = jnp.asarray(tr.ramp(-2.0, 2.0))  # h from -2 to 2 across the range
+    if error == "gumbel_min":  # eta~ = -eta: the blocks fit on -Z, as the effects on -X
+        kw["covariate_blocks"] = tuple(replace(b, Z=-jnp.asarray(b.Z, dtype=jnp.float64))
+                                       for b in kw.get("covariate_blocks", ()))
+    fs = glm._init_covariate_blocks(
+        TransformationFamilyState(**kw, theta=theta0, transformation=tr), n)
+    state = GIBSSState(
+        single_effects=[_empty_effect(p, prior_variance) for _ in range(L)],
+        total_message=Message(jnp.zeros(n), jnp.zeros(n)),
+        family_state=fs,
+    )
+    point = error == "normal" or _needs_cumulant(error, data.design)
+    null = HLaw(offset=_point_law() if point else None, log_kappa=jnp.zeros(n))
+    fit = _maximize(data, fs, jnp.zeros(n), null)
+    return replace(state, family_state=_with_h(fs, data, fit.theta))
+
+
+def predict_h(state, y):
+    """h(y) at the fitted coefficients: any y on the spline basis (the map and spline
+    extend linearly), a right-continuous step on the step basis (exact at the cuts)."""
+    fs = state.family_state
+    return fs.transformation.evaluate(np.asarray(fs.theta), np.asarray(y, dtype=float))
+
+
+def fit_transformation_susie(
+    X,
+    lower,
+    upper=None,
+    error="logistic",
+    L=5,  # int, or "auto" for greedy forward selection (grows to max_L)
+    degree=6,
+    n_interior=0,
+    basis="spline",
+    penalty=0.0,
+    offset_law=None,
+    estimate_h=True,
+    max_iter=50,
+    prior_variance=1.0,
+    family_state_kwargs=None,
+    center=True,
+    max_L=None,
+    tol_L=1.0,
+    stride=1,
+    initial_state=None,
+    route=None,
+    covariates=None,
+    covariate_blocks=(),
+):
+    """One-call transformation-model SuSiE: P(Y <= y | x) = F(h(y) - x b).
+
+    Each row is Y_i in (lower_i, upper_i]: `lower == upper` exact, `lower = -inf`
+    left-censored, `upper = +inf` right-censored; `upper=None` makes every row exact.
+    `error` is "logistic" (proportional odds), "gumbel_min" (proportional hazards, log
+    hazard ratio -b), "gumbel_max" (reverse-time proportional hazards) or "normal" (the
+    censored normal: Tobit / interval regression on h(Y), probit on two bins), or the
+    aliases "proportional_odds", "proportional_hazards", "reverse_proportional_hazards",
+    "probit". A positive effect moves Y up under every law.
+
+    h = s(g(y)): the rank map g into [0, 1] (the fit depends on y through its ranks only),
+    then a monotone B-spline of `degree` with `n_interior` quantile knots (0: Bernstein) and an optional
+    second-difference `penalty`. `offset_law` is how the other effects enter each update
+    and the h-step ("mixture" CAVI in Q2, the default; "gaussian" gIBSS-GO; "point"
+    gIBSS); None picks "mixture", or "gaussian" for the normal rows, which have no
+    mixture law (E log Phi has no CF form). `estimate_h=False` keeps h at the
+    no-covariate fit.
+
+    `covariates` (n, k), or (n,): fixed covariates, always in the model, as one Gaussian
+    factor under a diffuse prior (a covariate block with prior variance
+    `COVARIATE_PRIOR_VARIANCE`); no constant column (h absorbs the intercept).
+    `covariate_blocks` adds `gibss.covariate_blocks.CovariateBlock`s with their own
+    (optionally estimated) priors. Their coefficients are on X's scale under every law
+    (`state.family_state.covariate_blocks[i].mean`).
+
+    Convergence: a mixture-law fit is the exact model and stops on its exact ELBO
+    (`state.family_state.elbo_history`); the gaussian and point laws stop when the effects
+    and h stop moving (`skl_history`), without building the mixture law;
+    `family_state_kwargs={"track_elbo": True}` records the exact ELBO under them too.
+
+    `basis="step"` makes h free at each distinct finite endpoint instead (censored rows
+    only): the saturated h of grouped data. On ordinal levels
+    (`CensoredResponse.from_ordinal`) it is cumulative-link regression, proportional odds
+    under the logistic law:
+
+        r = CensoredResponse.from_ordinal(levels)
+        fit_transformation_susie(X, r.lower, r.upper, error="logistic", basis="step")
+
+    The Gumbel laws run on the Poisson kernels when no row needs the cumulant G (exact
+    plus right-censored rows for "gumbel_min", exact plus left-censored for
+    "gumbel_max"), else on the Mellin kernel; `route="spectral"` forces the latter.
+
+    Returns the fitted GIBSSState: PIPs in `state.single_effects[l].alpha`, effects on
+    X; `state.family_state.theta` and `.transformation` give h (`predict_h`)."""
+    error = _error_name(error)
+    if offset_law is None:
+        offset_law = "gaussian" if error == "normal" else "mixture"
+    if offset_law not in ("point", "gaussian", "mixture"):
+        raise ValueError(f"offset_law must be point, gaussian or mixture; got {offset_law!r}")
+    response = CensoredResponse.from_bounds(lower, upper)
+    if basis == "step":
+        tr = StepTransformation.from_response(response)
+    elif basis == "spline":
+        tr = Transformation.from_response(response, degree=degree, n_interior=n_interior)
+    else:
+        raise ValueError(f"basis must be 'spline' or 'step'; got {basis!r}")
+    greedy = L == "auto"
+    L_alloc = (min(20, X.shape[1]) if max_L is None else int(max_L)) if greedy else int(L)
+    data = prep_data(X, response, error, tr, center=center)
+    blocks = tuple(covariate_blocks)
+    if covariates is not None:
+        Z = np.asarray(covariates, dtype=float)
+        Z = Z[:, None] if Z.ndim == 1 else Z
+        blocks = (CovariateBlock(Z, name="covariates",
+                                 prior_variance=COVARIATE_PRIOR_VARIANCE),) + blocks
+    fsk = {"estimate_h": estimate_h, "penalty": float(penalty),
+           **({"covariate_blocks": blocks} if blocks else {}),
+           **(family_state_kwargs or {})}
+    state = initialize_state(data, error, L=L_alloc, offset_law=offset_law,
+                             family_state_kwargs=fsk, prior_variance=prior_variance,
+                             route=route)
+    fixed = fsk.get("estimate_prior_variance", True) is False
+    state = apply_warm_start(state, initial_state, data, greedy=greedy,
+                             fixed_prior_variance=prior_variance if fixed else None)
+    if greedy:
+        state = fit_ibss_greedy(data, state, default_schedule(), tol_L=tol_L, stride=stride,
+                                max_L=L_alloc, max_iter=max_iter)
+    else:
+        state = fit_ibss(data, state, default_schedule(), max_iter=max_iter)
+    return state
