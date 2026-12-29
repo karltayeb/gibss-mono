@@ -412,7 +412,7 @@ class TransformationFamilyState(glm.GLMFamilyState):
     the Poisson route's log w, both rebuilt whenever theta moves."""
 
     error: str = "logistic"
-    route: str = "spectral"  # "spectral" | "poisson"
+    route: str = "spectral"  # "spectral" | "poisson" | "vi"
     offset_law: str = "mixture"
     theta: Any = None
     transformation: Any = None  # monotone_spline.Transformation, for predict_h
@@ -435,6 +435,14 @@ class TransformationFamilyState(glm.GLMFamilyState):
             raise ValueError(
                 "h absorbs the intercept: it stays fixed at 0 (intercept='shared', "
                 "estimate_intercept=False, intercept_value=0).")
+
+    @property
+    def thresholds(self):
+        """h at the cuts on the step basis (the proportional-odds thresholds)."""
+        if isinstance(self.transformation, StepTransformation):
+            return self.theta
+        raise AttributeError("thresholds exist on the step basis only; theta holds the "
+                             "spline coefficients")
 
 
 def _route(error, design):

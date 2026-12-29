@@ -2427,7 +2427,7 @@ class CharFnSpectral(CharFnOffset):
             raise TypeError(
                 "CharFnSpectral supports responses whose rows are shifted logistic or "
                 "cloglog cumulants (`softplus_rows`: Bernoulli / Binomial / "
-                "NegativeBinomial, TwoGroupMarginal, ProportionalOdds, Cloglog, "
+                "NegativeBinomial, TwoGroupMarginal, SoftplusRows, Cloglog, "
                 f"HazardRows); got {type(base).__name__}."
             )
         self.ref_for(base)  # validates the reference against the rows' cumulant

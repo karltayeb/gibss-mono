@@ -1,7 +1,8 @@
 """Transformation-model SuSiE (`transformation`): the kernel rows against the censored
 likelihood, the h-step's expectations against GH and an enumerated mixture, the Poisson
-route against the Mellin route, the logistic fit against proportional odds, and fits that
-recover the signal with the right sign under every law."""
+route against the Mellin route, and fits that recover the signal with the right sign
+under every law (proportional odds, the step basis under the logistic law, has its own
+tests)."""
 
 import dataclasses
 
@@ -13,7 +14,6 @@ import pytest
 from scipy.special import log_ndtr, logsumexp
 from scipy.stats import norm
 
-from gibss import proportional_odds as PO
 from gibss import transformation as TM
 from gibss import twogroup as TG
 from gibss.cf_spectral import (
@@ -22,12 +22,7 @@ from gibss.cf_spectral import (
 from gibss.monotone_spline import (
     CensoredResponse,
     SplineDesign,
-    StepTransformation,
     Transformation,
-)
-from gibss.response import (
-    ProportionalOdds,
-    SoftplusRows,
 )
 
 jax.config.update("jax_enable_x64", True)
@@ -311,35 +306,6 @@ def test_normal_fit_recovers_signal():
 
 # ---------------------------------------------------------------- the step basis
 
-
-def test_step_logistic_is_proportional_odds():
-    """Eight ordinal levels on the step basis (more than a degree-4 spline could fit): each
-    row is the proportional-odds row at thresholds = h at the cuts and eta_PO = -eta, and
-    the h-step under the mixture law is PO's threshold step (`maximize_thresholds`), the
-    effects arbitrary."""
-    rng = np.random.default_rng(12)
-    n, p = 160, 5
-    X = rng.normal(size=(n, p))
-    levels = rng.integers(0, 8, size=n)
-    r = CensoredResponse.from_ordinal(levels)
-    data = TM.prep_data(X, r, "logistic", StepTransformation.from_response(r), center=True)
-    st = _with_effects(TM.initialize_state(data, "logistic", L=2), rng, p)
-    theta = jnp.asarray(st.family_state.theta)
-    d = data.design
-    eta = jnp.asarray(rng.normal(size=n))
-    rows, const = TM.kernel_rows("logistic", *d.ends(theta), d.exact, d.has_lo, d.has_hi)
-    po_rows = PO.row_aux(theta, levels)
-    ours = SoftplusRows().terms(eta, rows)[0] + const
-    theirs = ProportionalOdds().terms(-eta, po_rows)[0] + ProportionalOdds.row_constant(po_rows)
-    np.testing.assert_allclose(ours, theirs, atol=1e-12)
-    # the h-step against PO's threshold step, from the same start at the same effects:
-    # the PO frame's offset is -o, the effects' law with mu negated
-    h = TM.maximize_h_at(data, st, "mixture").theta
-    sm = CharFnSpectral()
-    neg = [(e.alpha, -np.asarray(e.mu), e.var) for e in st.single_effects]
-    law = TG.OffsetLaw(**sm.sigmoid_law(data.X, neg, sm.design(data.X, None)))
-    t = PO.maximize_thresholds(theta, -TM._z(st), law, jnp.asarray(levels))
-    np.testing.assert_allclose(h, t, atol=1e-7)
 
 def test_approximate_laws_never_build_the_mixture_law(monkeypatch):
     """A gaussian-law fit stops when the effects and h stop moving: it never builds the

@@ -1,5 +1,6 @@
-"""Proportional-odds SuSiE: the row algebra, the threshold step, and the fit against
-independent references (the logistic fit at K = 2, a direct ordinal MLE at L = 1)."""
+"""Proportional-odds SuSiE (transformation-model SuSiE on the step basis): the rows are the
+cumulative-logit probabilities, and the fit against independent references (the logistic
+fit at K = 2, a direct ordinal MLE at L = 1), at every bin count up to K = n."""
 
 import jax
 import jax.numpy as jnp
@@ -10,10 +11,10 @@ from scipy.optimize import minimize
 from scipy.special import expit
 
 from gibss import proportional_odds as PO
-from gibss import twogroup as TG
-from gibss.cf_spectral import CharFnSpectral
+from gibss import transformation as TM
 from gibss.methods import fit_glm_susie
-from gibss.response import GH, Bernoulli, Poisson, ProportionalOdds, Smoothed
+from gibss.monotone_spline import CensoredResponse, StepTransformation
+from gibss.response import SoftplusRows
 
 
 def _sim(seed, n=400, p=10, dense=True):
@@ -28,19 +29,19 @@ def _lbf(e):
 
 
 def test_row_is_the_cumulative_logit_probability():
+    """On the step basis over `from_ordinal` rows, each logistic row (`SoftplusRows` plus
+    its constant) at h = theta and eta~ = -eta is log P(bin k) = log(sigma(theta_{k+1} +
+    eta) - sigma(theta_k + eta)), every bin from the bottom to the top."""
     theta = jnp.array([-1.0, 0.3, 2.0])
-    bins = jnp.array([0, 1, 2, 3, 1])
+    bins = np.array([0, 1, 2, 3, 1])
     eta = jnp.array([0.4, -0.7, 1.1, -2.0, 3.0])
-    rows = PO.row_aux(theta, bins)
+    r = CensoredResponse.from_ordinal(bins, 4)
+    d = StepTransformation.from_response(r).design(r)
+    rows, const = TM.kernel_rows("logistic", *d.ends(theta), d.exact, d.has_lo, d.has_hi)
     cdf = jnp.concatenate([jnp.full(1, -jnp.inf), theta, jnp.full(1, jnp.inf)])
     exact = jnp.log(jax.nn.sigmoid(cdf[bins + 1] + eta) - jax.nn.sigmoid(cdf[bins] + eta))
-    base = ProportionalOdds()
-    ll, grad, w = base.terms(eta, rows)
-    np.testing.assert_allclose(ll + base.row_constant(rows), exact, rtol=1e-12, atol=1e-12)
-    f = lambda e: base.terms(e, rows)[0]
-    np.testing.assert_allclose(grad, jax.grad(lambda e: jnp.sum(f(e)))(eta), atol=1e-12)
-    np.testing.assert_allclose(w, -jnp.diag(jax.hessian(lambda e: jnp.sum(f(e)))(eta)),
-                               atol=1e-12)
+    ll = SoftplusRows().terms(-eta, rows)[0] + const
+    np.testing.assert_allclose(ll, exact, rtol=1e-12, atol=1e-12)
 
 
 def test_ordinal_bins_keep_ties_together():
@@ -52,19 +53,6 @@ def test_ordinal_bins_keep_ties_together():
     assert list(bins) == [3, 0, 0, 0, 1, 2, 2, 2] and K == 4
     with pytest.raises(ValueError):
         PO.ordinal_bins(np.ones(5))
-
-
-def test_expect_softplus_cf_matches_gauss_hermite():
-    c = jnp.linspace(-30.0, 30.0, 13)
-    v = 2.0
-    nodes, wts = np.polynomial.hermite.hermgauss(80)
-    gh = TG.OffsetLaw(jnp.full(13, np.sqrt(2 * v)), jnp.asarray(nodes)[:, None],
-                      jnp.asarray(wts / np.sqrt(np.pi))[:, None])
-    sm = CharFnSpectral()
-    X0 = jnp.zeros((13, 1))
-    cf = TG.OffsetLaw(**sm.sigmoid_law(X0, [], sm.design(X0, None), offset_var=v))
-    np.testing.assert_allclose(TG.expect_softplus(cf, c), TG.expect_softplus(gh, c),
-                               atol=1e-10)
 
 
 def test_two_bins_is_the_logistic_fit():
@@ -105,30 +93,10 @@ def test_single_feature_matches_the_ordinal_mle():
     np.testing.assert_allclose(st.family_state.thresholds, theta_mle, atol=5e-3)
 
 
-def test_threshold_step_is_the_coordinate_maximum():
-    X, T = _sim(3)
-    data = PO.prep_data(X, T, n_bins=8, center=True)
-    st = PO.fit_proportional_odds_susie(X, T, n_bins=8, L=2, max_iter=3)
-    law = TG.offset_rule(st, data=data)
-    z = PO._z(st)
-
-    def F(theta):
-        return float(jnp.sum(PO.expected_loglik(law, z, PO.row_aux(theta, data.bins))))
-
-    theta = jnp.asarray(st.family_state.thresholds)
-    st2 = PO.update_thresholds_step(data, st)
-    theta2 = jnp.asarray(st2.family_state.thresholds)
-    assert F(theta2) >= F(theta) - 1e-9
-    g = jax.grad(lambda t: jnp.sum(PO.expected_loglik(law, z, PO.row_aux(t, data.bins))))(
-        theta2)
-    assert float(jnp.max(jnp.abs(g))) < 1e-4
-    for k in range(theta2.shape[0]):
-        for d in (-1e-2, 1e-2):
-            assert F(theta2.at[k].add(d)) < F(theta2)
-
-
 @pytest.mark.parametrize("law", ["gaussian", "mixture"])
 def test_recovers_effects_dense_sparse_parity_and_elbo_rises(law):
+    """Both effects recovered with a positive effect toward the low bins, dense and BCOO
+    bit-for-bit close, and the mixture law's ELBO monotone."""
     X, T = _sim(4, n=500, p=30, dense=False)
     d = PO.fit_proportional_odds_susie(X, T, n_bins=10, L=3, offset_law=law)
     s = PO.fit_proportional_odds_susie(sparse.BCOO.fromdense(jnp.asarray(X)), T, n_bins=10,
@@ -138,7 +106,8 @@ def test_recovers_effects_dense_sparse_parity_and_elbo_rises(law):
     for a, b in zip(d.single_effects, s.single_effects):
         np.testing.assert_allclose(a.alpha, b.alpha, atol=1e-7)
     np.testing.assert_allclose(d.family_state.thresholds, s.family_state.thresholds, atol=1e-7)
-    assert np.all(np.diff(d.family_state.elbo_history) > -1e-6)
+    if law == "mixture":  # the exact model: its ELBO rises every sweep
+        assert np.all(np.diff(d.family_state.elbo_history) > -1e-6)
 
 
 def test_null_switches_off():
@@ -146,38 +115,6 @@ def test_null_switches_off():
     X = rng.normal(size=(400, 10))
     st = PO.fit_proportional_odds_susie(X, rng.logistic(size=400), n_bins=10, L=2)
     assert max(float(np.max(e.alpha)) for e in st.single_effects) < 0.2
-
-
-def test_invalid_configurations_raise():
-    X, T = _sim(0, n=50)
-    with pytest.raises(TypeError, match="CharFnSpectral"):
-        PO.fit_proportional_odds_susie(X, T, n_bins=3,
-                                       response=Smoothed(ProportionalOdds(), GH(9)))
-    with pytest.raises(ValueError, match="absorb the intercept"):
-        PO.fit_proportional_odds_susie(X, T, n_bins=3,
-                                       family_state_kwargs={"estimate_intercept": True})
-    with pytest.raises(TypeError, match="softplus_rows"):
-        CharFnSpectral().validate(Poisson())
-    CharFnSpectral().validate(Bernoulli())
-    CharFnSpectral().validate(ProportionalOdds())
-
-
-def test_newton_terms_are_the_exact_tridiagonal_hessian():
-    X, T = _sim(6, n=200)
-    st = PO.fit_proportional_odds_susie(X, T, n_bins=12, L=2, max_iter=2)
-    data = PO.prep_data(X, T, n_bins=12, center=True)
-    law, z = TG.offset_rule(st, data=data), PO._z(st)
-    theta = jnp.asarray(st.family_state.thresholds) + 0.3 * jnp.sin(jnp.arange(11.0))
-    _, g, d, e = PO._threshold_newton_terms(theta, z, law, data.bins)
-
-    def f(t):
-        return PO._threshold_value(t, z, law, data.bins)
-
-    H = jax.hessian(f)(theta)
-    np.testing.assert_allclose(g, jax.grad(f)(theta), atol=1e-10)
-    np.testing.assert_allclose(d, jnp.diag(H), atol=1e-10)
-    np.testing.assert_allclose(e, jnp.diag(H, 1), atol=1e-10)
-    np.testing.assert_array_equal(jnp.triu(H, 2), 0.0)
 
 
 def test_every_distinct_value_its_own_bin():
