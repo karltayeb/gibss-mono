@@ -1637,7 +1637,13 @@ def _newton_solve(ref, design, aux, pre, ytil, base, prior_variance, m0, s0, n_i
     def terms(m, s):
         return _spectral_terms(ref, design, aux, pre, m, s)
 
-    T00 = terms(jnp.zeros(p), jnp.zeros(p))[0]  # the null (b = 0), per column
+    T_null = terms(jnp.zeros(p), jnp.zeros(p))
+    T00 = T_null[0]  # the null (b = 0), per column
+    # Never start wider than the Laplace posterior at the null curvature: a cold start at
+    # s = sqrt(prior variance) can sit where the Gaussian factor damps every frequency, the
+    # surrogate is nearly flat and Newton crawls (the profiled search's large trials on an
+    # effect switched off, `init` with v = 0, ran to n_iter on cloglog rows).
+    s0 = jnp.minimum(s0, 1.0 / jnp.sqrt(inv_pv + jnp.maximum(T_null[3], 0.0)))
 
     def elbo(m, s, val):
         kl = 0.5 * (inv_pv * (m * m + s * s) - 1.0 - jnp.log(inv_pv * s * s))
@@ -2429,7 +2435,7 @@ class CharFnSpectral(CharFnOffset):
         return phi, V
 
     def sigmoid_law(self, X, effects, design, offset_var=0.0, colmean=None, kappa=8.0,
-                    decay=36.0, reach_var=0.0):
+                    decay=36.0, reach_var=0.0, cumulant="logistic"):
         """The exact offset law for expectations of the logistic function, `E sigma(z_i +
         o_i)` with `o` the zero-mean offset of `effects` (+ `N(0, offset_var)`), against
         the point-mass reference:
@@ -2454,7 +2460,12 @@ class CharFnSpectral(CharFnOffset):
         decay` and a period of `2.2 zmax` keeps every aliased image below the same
         bound, whatever `z` is (the grid does not depend on the llr). Uncached: the
         E-step's grid is its own, and caching it would evict the effect updates'
-        factors."""
+        factors.
+
+        `cumulant="cloglog"` builds the same law on the Mellin kernel's grid, for `E G(z +
+        o)` (`transformation.expect_cumulant`): `cv` and `w1`, `w2` are then complex and
+        every sum reads `Re` of the weight times the integrand. The logistic-only readers
+        (`twogroup.expect_sigmoid`, `expect_marginal`) refuse it."""
         n = X.shape[0]
         u = _umax(design)
         shift = 0.0
@@ -2464,7 +2475,7 @@ class CharFnSpectral(CharFnOffset):
             shift += 2.0 * float(jnp.max(jnp.where(live, u * jnp.abs(jnp.asarray(mu)), 0.0)))
             var += float(jnp.max(jnp.where(live, u * u * jnp.asarray(v), 0.0)))
         zmax = shift + kappa * math.sqrt(var) + decay
-        ref = Reference("null")
+        ref = Reference("null", cumulant=cumulant)
         Tmax = ref.tail_Tmax(self.tol)
         ntau = ladder_ntau(math.ceil(2.2 * zmax * Tmax / (2.0 * math.pi)) + 1)
         tau, wq, psi = ref.grid(Tmax, ntau)
