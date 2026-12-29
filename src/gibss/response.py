@@ -38,6 +38,7 @@ from functools import partial
 import jax
 import jax.numpy as jnp
 import numpy as np
+from jax.scipy.special import log_ndtr
 
 from ._numerics import (
     _cheb_diff_matrix,
@@ -53,6 +54,7 @@ __all__ = [
     "Adjusted",
     "Bernoulli",
     "Binomial",
+    "CensoredNormalRows",
     "Cloglog",
     "Compress",
     "CompressSelfNorm",
@@ -74,6 +76,7 @@ __all__ = [
     "SelfNormQuad",
     "Smoothed",
     "Smoother",
+    "SoftplusRows",
     "Taylor",
     "TaylorFixed",
     "TwoGroupMarginal",
@@ -2443,6 +2446,82 @@ class ProportionalOdds(ResponseModel):
         both = has_hi * has_lo
         gap = jnp.where(both > 0, hi - lo, 1.0)
         return has_hi * hi + both * jnp.where(both > 0, log1mexp(gap), 0.0)
+
+
+@dataclass(frozen=True)
+class SoftplusRows(ResponseModel):
+    """A row of two shifted logistic cumulants with free weights,
+
+        loglik = y eta - s1 A(eta + c1) - s2 A(eta + c2),    A = softplus,
+
+    aux = (y, s1, c1, s2, c2), each (n,). The logistic transformation model's rows
+    (`transformation.logistic_rows`): an exact row is `(1, 0, -, 2, -h)`, a right-censored
+    one `(1, 0, -, 1, -h_L)`, left-censored `(0, 1, -h_R, 0, -)`, interval-censored `(1, 1,
+    -h_R, 1, -h_L)`, each up to an eta-free constant. Concave in eta for s1, s2 >= 0, and
+    `weight` is the exact curvature."""
+
+    softplus_rows = True
+
+    def terms(self, eta, aux):
+        y, s1, c1, s2, c2 = aux
+        p1, p2 = jax.nn.sigmoid(eta + c1), jax.nn.sigmoid(eta + c2)
+        loglik = y * eta - s1 * jax.nn.softplus(eta + c1) - s2 * jax.nn.softplus(eta + c2)
+        grad = y - s1 * p1 - s2 * p2
+        weight = s1 * p1 * (1.0 - p1) + s2 * p2 * (1.0 - p2)
+        return loglik, grad, weight
+
+    def softplus_terms(self, aux):
+        y, s1, c1, s2, c2 = aux
+        return y, ((s1, c1), (s2, c2))
+
+
+@dataclass(frozen=True)
+class CensoredNormalRows(ResponseModel):
+    """The normal transformation model's rows, `log P(Y_i in (L_i, R_i] | eta_i)` with
+    `h(Y) - eta ~ N(0, 1)`:
+
+        exact     log phi(h - eta)              (the log h' term is eta-free, left out)
+        right     log Phi(eta - h_L)
+        left      log Phi(h_R - eta)
+        interval  log [Phi(h_R - eta) - Phi(h_L - eta)]
+
+    aux = (h_lo, h_hi, exact, has_lo, has_hi), each (n,), the masks 0/1 (exact rows read
+    h_lo). Log-concave in eta; `weight` is the exact curvature, from inverse Mills
+    ratios in log space (finite far in either tail)."""
+
+    def terms(self, eta, aux):
+        h_lo, h_hi, exact, has_lo, has_hi = aux
+        ex = exact > 0
+        left = (has_lo <= 0) & (has_hi > 0)
+        right = (has_lo > 0) & (has_hi <= 0)
+        iv = (has_lo > 0) & (has_hi > 0) & ~ex
+        # exact: quadratic
+        r = jnp.where(ex, h_lo - eta, 0.0)
+        ll_e, g_e = -0.5 * r * r - 0.5 * np.log(2.0 * np.pi), r
+        # one-sided: log Phi(z), z = eta - h_L (right) or h_R - eta (left)
+        z = jnp.where(right, eta - h_lo, jnp.where(left, h_hi - eta, 0.0))
+        lz = log_ndtr(z)
+        mills = jnp.exp(_log_phi(z) - lz)  # phi / Phi
+        sign = jnp.where(right, 1.0, -1.0)
+        w_1 = mills * (z + mills)
+        # interval: a = h_L - eta < b = h_R - eta
+        a = jnp.where(iv, h_lo - eta, 0.0)
+        b = jnp.where(iv, h_hi - eta, 1.0)
+        upper = a + b > 0.0  # take the tail the interval sits in
+        p_ = jnp.where(upper, log_ndtr(-a), log_ndtr(b))
+        q_ = jnp.where(upper, log_ndtr(-b), log_ndtr(a))
+        lp = p_ + log1mexp(p_ - q_)  # log(Phi(b) - Phi(a))
+        ra, rb = jnp.exp(_log_phi(a) - lp), jnp.exp(_log_phi(b) - lp)
+        g_i = ra - rb
+        w_i = b * rb - a * ra + g_i * g_i
+        ll = jnp.where(ex, ll_e, jnp.where(iv, lp, lz))
+        grad = jnp.where(ex, g_e, jnp.where(iv, g_i, sign * mills))
+        weight = jnp.where(ex, 1.0, jnp.where(iv, w_i, w_1))
+        return ll, grad, weight
+
+
+def _log_phi(z):
+    return -0.5 * z * z - 0.5 * np.log(2.0 * np.pi)
 
 
 @dataclass(frozen=True)
