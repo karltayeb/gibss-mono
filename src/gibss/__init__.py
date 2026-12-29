@@ -1,4 +1,5 @@
 import os
+import warnings
 
 import jax
 
@@ -32,9 +33,9 @@ def enable_compilation_cache(path: str | None = None) -> str:
 if os.environ.get("GIBSS_USE_JAX_CACHE", "").lower() in ("1", "true", "yes"):
     try:
         enable_compilation_cache()
-    except Exception:
+    except OSError as err:
         # Never let cache setup break import (e.g. unwritable home dir).
-        pass
+        warnings.warn(f"gibss: JAX compilation cache disabled ({err})", stacklevel=2)
 
 from ._logistic_intercept import _logistic_intercept
 from .cox_poisson import fit_cox_susie
