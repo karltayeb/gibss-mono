@@ -119,6 +119,7 @@ from .cf_offset import (
     CharFnOffset,
     _binary_matmul,
     _effect_cf,
+    _FactorCache,
     _frequency_grid,
     _mixture_tail_Tmax,
     _psi_tail_Tmax,
@@ -135,16 +136,16 @@ from .response import _PROBIT_MIXTURES, Bernoulli
 
 __all__ = [
     "CUMULANTS",
+    "MAX_LEVELS",
     "CharFnSpectral",
     "ChebDesign",
+    "DenseDesign",
     "Exposure",
+    "LevelDesign",
+    "Reference",
+    "RowSplit",
     "SparseChebDesign",
     "SparseDesign",
-    "sparse_design",
-    "DenseDesign",
-    "LevelDesign",
-    "MAX_LEVELS",
-    "Reference",
     "SpectralAux",
     "TwoLevelDesign",
     "cheb_design",
@@ -154,15 +155,16 @@ __all__ = [
     "cumulant_of",
     "dense_design",
     "glm_spectral_ser",
-    "glm_spectral_ser_profiled",
     "glm_spectral_ser_grid",
-    "prior_variance_grid",
-    "ser_profile_value",
+    "glm_spectral_ser_profiled",
     "grid_error",
     "ladder_ntau",
     "level_design",
     "level_factor",
     "ones_design",
+    "prior_variance_grid",
+    "ser_profile_value",
+    "sparse_design",
     "spectral_ntau",
     "spectral_null_loglik",
     "two_level_design",
@@ -291,7 +293,11 @@ class SpectralAux(NamedTuple):
     `log_exposure` (n,) or None: rows with a rate term `- w_i e^{eta_i}`
     (`ResponseModel.exposure`) carry `log w_i + log E e^{o_i}`, the zero-mean offset's
     log-MGF under the same law as `phi` folded in, so the rate's expectation at any
-    predictor `eta` is `exp(eta + log_exposure)` (`-inf` for no rate)."""
+    predictor `eta` is `exp(eta + log_exposure)` (`-inf` for no rate).
+
+    `rows` (k,) or None: on a `RowSplit` design, the rows with a cumulant term. `phi` and
+    `V` are then over those rows only, while `y` and `log_exposure` stay over all n rows
+    (the linear and rate terms need no grid); `_fourier_aux` gives the restricted view."""
 
     y: Any
     phi: Any
@@ -300,6 +306,20 @@ class SpectralAux(NamedTuple):
     wq: Any
     psi: Any
     log_exposure: Any = None
+    rows: Any = None
+
+
+def _take_rows(tree, rows):
+    """Every per-row leaf of `tree` (ndim >= 1) at `rows`; scalars stay."""
+    return jax.tree_util.tree_map(lambda a: a[rows] if jnp.ndim(a) >= 1 else a, tree)
+
+
+def _fourier_aux(aux):
+    """The rows the Fourier sums run over, as a plain `SpectralAux` (`rows` None): `aux`
+    itself, or on a `RowSplit` its `y` restricted to `aux.rows` and no rate term."""
+    if aux.rows is None:
+        return aux
+    return aux._replace(y=_take_rows(aux.y, aux.rows), log_exposure=None, rows=None)
 
 
 class TwoLevelDesign(NamedTuple):
@@ -537,6 +557,48 @@ class SparseChebDesign(NamedTuple):
     @property
     def hi(self):
         return self.sparse.hi
+
+
+class RowSplit(NamedTuple):
+    """A design split by the rows' cumulant weight. Rows with no cumulant term (every
+    `s_ir = 0`: a cloglog row with only a rate term, such as a `y = 0` cloglog row or an
+    exact or right-censored proportional-hazards row) add nothing to the Fourier sums.
+    The kernel therefore runs those sums on `fourier`, the kernel design of `X[rows]`, and
+    the linear term `sum_i y_i x_ij` and the rate term on `full`, the design of all of
+    `X`. Per Newton step that is O(k p ntau) + O(n p) instead of O(n p ntau). `X` is
+    `X[rows]` (dense or BCOO), for the offset CF on those rows. Built once per fit by
+    `CharFnSpectral.row_split`."""
+
+    rows: Any
+    X: Any
+    fourier: Any
+    full: Any
+
+
+def _fourier_design(design):
+    """The design the Fourier sums run on: `design.fourier` on a `RowSplit`."""
+    return design.fourier if isinstance(design, RowSplit) else design
+
+
+def _row_bucket(k):
+    """`k` rounded up to 8 steps per doubling (at most 12.5% padding), at least 8."""
+    k = max(int(k), 8)
+    q = 1 << max(0, k.bit_length() - 4)
+    return -(-k // q) * q
+
+
+def take_matrix_rows(X, rows):
+    """`X[rows]` for a dense array or a BCOO matrix (`rows` sorted, NumPy)."""
+    if not isinstance(X, jsparse.BCOO):
+        return jnp.asarray(X)[jnp.asarray(rows)]
+    n, p = X.shape
+    pos = np.full(n, -1)
+    pos[rows] = np.arange(rows.size)
+    idx = np.asarray(X.indices)
+    keep = pos[idx[:, 0]] >= 0
+    new = np.stack([pos[idx[keep, 0]], idx[keep, 1]], axis=1)
+    return jsparse.BCOO((jnp.asarray(np.asarray(X.data)[keep]), jnp.asarray(new)),
+                        shape=(int(rows.size), p))
 
 
 def sparse_design(X, colmean=None):
@@ -1167,6 +1229,22 @@ def _dense_moments(design, y, s, se):
     return colsum(y, design.Xb), colsum(s, design.Xb), colsum(s, X2), colsum(se, design.Xb)
 
 
+def _design_ytil(design, y):
+    """`sum_i y_i xt_ij` (p,) on any uncollapsed kernel design (two-level, level, dense,
+    sparse): the linear term of a `RowSplit`, which runs over every row."""
+    if isinstance(design, TwoLevelDesign):
+        y1 = (y[None, :] @ design.B)[0]
+        return design.hi * y1 + design.lo * (jnp.sum(y) - y1)
+    if isinstance(design, LevelDesign):
+        Y = [(y[None, :] @ _level_members(design, k))[0] for k in range(1, design.K)]
+        y0 = jnp.sum(y) - sum(Y) if Y else jnp.full(design.levels.shape[1], jnp.sum(y))
+        return jnp.sum(design.levels * jnp.stack([y0] + Y), axis=0)
+    if isinstance(design, (SparseDesign, SparseChebDesign)):
+        return _sparse_ytil(design.sparse if isinstance(design, SparseChebDesign) else design, y)
+    d = _dense_of(design)
+    return _dense_moments(d, y, y, y)[0]
+
+
 def _dense_prepare(ref, design, aux, offset, base):
     W, y, rows, mult = _row_weights(aux, offset, base)
     Z = _ref_weights(ref, aux, offset, mult)
@@ -1405,8 +1483,20 @@ def _check_cumulant(ref, base):
 @partial(jax.jit, static_argnames=("ref", "base"))
 def _prepare(ref, design, aux, offset, base):
     """Everything the kernel's Newton loop reads that does not depend on `(m, s)`:
-    `(pre, ytil)` with `ytil = sum_i y_i xt_ij`."""
+    `(pre, ytil)` with `ytil = sum_i y_i xt_ij`. On a `RowSplit` the Fourier data come
+    from the rows with a cumulant term and `ytil` and the rate term from every row."""
     _check_cumulant(ref, base)
+    if not isinstance(design, RowSplit):
+        pre, ytil = _prepare_rows(ref, design, aux, offset, base)
+        return pre._replace(expo=_exposure_prepare(design, aux, offset)), ytil
+    pre, _ = _prepare_rows(ref, design.fourier, _fourier_aux(aux), offset[aux.rows], base)
+    y, _ = _components(base, aux.y, offset.shape[0])
+    return (pre._replace(expo=_exposure_prepare(design.full, aux, offset)),
+            _design_ytil(design.full, y))
+
+
+def _prepare_rows(ref, design, aux, offset, base):
+    """`_prepare` on one design over the rows of `aux`, without the rate term."""
     if isinstance(design, DenseDesign):
         pre, ytil = _dense_prepare(ref, design, aux, offset, base)
     elif isinstance(design, ChebDesign):
@@ -1419,7 +1509,7 @@ def _prepare(ref, design, aux, offset, base):
         pre, ytil = _collapse_levels(ref, design, aux, offset, base)
     else:
         pre, ytil = _collapse(ref, design, aux, offset, base)
-    return pre._replace(expo=_exposure_prepare(design, aux, offset)), ytil
+    return pre, ytil
 
 
 def _level_sums(ref, pre, aux, m, s):
@@ -1510,6 +1600,8 @@ def _spectral_terms(ref, design, aux, pre, m, s, rate=True):
     one (and `rate`). The constant is the reference's off-support contribution and cancels
     against `terms(0, 0)`, the null. `pre` is `_prepare`'s first output for the same
     reference and design."""
+    full = design.full if isinstance(design, RowSplit) else design
+    design = _fourier_design(design)
     if isinstance(pre, EntryPre):
         trap, lim, aff = _dense_sums(ref, design, aux, pre, m, s)
         closed = pre.closed
@@ -1521,7 +1613,7 @@ def _spectral_terms(ref, design, aux, pre, m, s, rate=True):
         closed = pre.closed
     T = _finish(trap, lim, aff, aux.wq[0]) + _closed_terms(ref, closed, m, s)
     if rate and pre.expo is not None:
-        T = T + _exposure_terms(design, pre.expo, m, s)
+        T = T + _exposure_terms(full, pre.expo, m, s)
     return T
 
 
@@ -1630,7 +1722,8 @@ def _newton_solve(ref, design, aux, pre, ytil, base, prior_variance, m0, s0, n_i
     # the optimum a Newton step gains less than that; the line search must not read noise
     # as a decrease (each rejected trial is a full evaluation, a pass over X when dense).
     # The 2-cycle it guards against loses O(1) nats per step, far above this floor.
-    noise = 1e-12 * (1.0 + jnp.sum(_scale_abs(base, aux.y, aux.phi.shape[0])))
+    fa = _fourier_aux(aux)
+    noise = 1e-12 * (1.0 + jnp.sum(_scale_abs(base, fa.y, fa.phi.shape[0])))
     if pre.expo is not None:
         noise = noise + 1e-12 * pre.expo.total
 
@@ -2179,10 +2272,14 @@ def spectral_null_loglik(aux, offset, base=Bernoulli(), ref=Reference()):
     exp(eta_i + log_exposure_i)`."""
     _check_cumulant(ref, base)
     offset = jnp.asarray(offset)
-    n = aux.phi.shape[0]
-    y, comps = _components(base, aux.y, n)
+    y, _ = _components(base, aux.y, offset.shape[0])
+    total = jnp.sum(y * offset)  # the linear term, over every row
+    rate = None if aux.log_exposure is None else jnp.sum(jnp.exp(offset + aux.log_exposure))
+    if aux.rows is not None:  # a `RowSplit`: the cumulant terms over their rows only
+        offset = offset[aux.rows]
+        aux = _fourier_aux(aux)
+    _, comps = _components(base, aux.y, offset.shape[0])
     cv, _, _ = _weights(aux.tau, aux.wq, aux.psi)
-    total = jnp.sum(y * offset)
     for s, c in comps:
         z = offset if c is None else offset + c
         phase = jnp.exp(1j * aux.tau[None, :] * z[:, None])
@@ -2199,8 +2296,8 @@ def spectral_null_loglik(aux, offset, base=Bernoulli(), ref=Reference()):
                 jnp.zeros_like(z), jnp.ones_like(z),
             )[0]
         total = total - jnp.sum(s * (ref_val - corr))
-    if aux.log_exposure is not None:
-        total = total - jnp.sum(jnp.exp(offset + aux.log_exposure))
+    if rate is not None:
+        total = total - rate
     return total
 
 
@@ -2228,6 +2325,18 @@ class _ReachMark:
 
     def __init__(self, value: float = 0.0):
         self.value = float(value)
+
+
+class _RowsMemo:
+    """The per-effect factor memo for a `RowSplit`'s rows, kept apart from the full-row
+    memo (the shared-intercept factor runs over every row with the same effect slots).
+    Reset when the split's rows change."""
+
+    __slots__ = ("cache", "rows")
+
+    def __init__(self):
+        self.rows = None
+        self.cache = None
 
 
 @dataclass(frozen=True)
@@ -2280,8 +2389,15 @@ class CharFnSpectral(CharFnOffset):
     # (A two-group fit at n = 400 climbed to N = 256 on every update for its causal
     # column: 13 of its 14 s in error estimates.)
     cheb_min_gain: float = 4.0
+    # Run the Fourier sums only over rows with a cumulant term (`RowSplit`), the linear
+    # and rate terms over every row. Only cloglog-type rows have none (`Cloglog` y = 0,
+    # `HazardRows` with s = 0); a logistic-cumulant fit never splits.
+    split_rows: bool = True
     _mark: _ReachMark = field(
         default_factory=_ReachMark, compare=False, repr=False, hash=False
+    )
+    _rows_memo: _RowsMemo = field(
+        default_factory=_RowsMemo, compare=False, repr=False, hash=False
     )
     _designs: dict = field(default_factory=dict, compare=False, repr=False, hash=False)
 
@@ -2364,12 +2480,51 @@ class CharFnSpectral(CharFnOffset):
         self._designs[key] = (X, d)
         return d
 
+    def row_split(self, design, X, colmean, base, y):
+        """`design` (the kernel design of `X`) as a `RowSplit` when some rows carry no
+        cumulant term (`_scale_abs` zero: every `s_ir = 0`), else `design` itself. Cached
+        per `(X, colmean, rows)`: the rows are fixed by the response (the censoring
+        pattern, the zeros of a binary outcome), so a fit builds `X[rows]` and its design
+        once."""
+        if not self.split_rows or isinstance(design, RowSplit):
+            return design
+        n = X.shape[0]
+        live = np.asarray(_scale_abs(base, y, n)) != 0.0
+        k = _row_bucket(int(live.sum()))
+        if k >= n:
+            return design
+        # pad with zero-weight rows (they add nothing to the Fourier sums) to a bucketed
+        # count, so refits on data of the same size reuse the compiled kernels
+        rows = np.sort(np.r_[np.flatnonzero(live), np.flatnonzero(~live)[: k - live.sum()]])
+        key = ("split", id(X), None if colmean is None else id(colmean), rows.size,
+               hash(rows.tobytes()))
+        hit = self._designs.get(key)
+        if hit is not None and hit[0] is X:
+            return hit[1]
+        XR = take_matrix_rows(X, rows)
+        split = RowSplit(jnp.asarray(rows), XR, self.design(XR, colmean), design)
+        self._designs[key] = (X, split)
+        return split
+
+    def _split_memo(self, split):
+        """The factor memo for `split`'s rows (None when memoization is off)."""
+        if self.factor_cache_bytes <= 0:
+            return None
+        rm = self._rows_memo
+        if rm.rows is not split.rows:
+            rm.rows, rm.cache = split.rows, _FactorCache(self.factor_cache_bytes)
+        return rm.cache
+
     def build_spectral_aux(self, base, y, X, effects, offset, design, law, offset_var=0.0,
                            colmean=None, keys=None, ntau=None):
         """The `SpectralAux` for one effect update. `effects` are the OTHER effects as
         `(alpha, mu, var)` over the shared design `X`; `law = (m, v)` is the updated
         effect's current (or trial) posterior, used only to size the grid. `ntau` pins a
-        rung of the ladder (the engine's refit); None sizes it from the reach."""
+        rung of the ladder (the engine's refit); None sizes it from the reach. On a
+        `RowSplit` the CF and the offset variance cover the split's rows (`aux.rows`) and
+        the rate term every row."""
+        split = design if isinstance(design, RowSplit) else None
+        design = _fourier_design(design)
         ref = self.ref_for(base)
         Tmax = ref.tail_Tmax(self.tol)
         n = X.shape[0]
@@ -2396,18 +2551,26 @@ class CharFnSpectral(CharFnOffset):
         ntau = self._ratchet.apply(ladder_ntau(ntau), 1 << 14)
         tau, wq, psi = ref.grid(Tmax, ntau)
         lex = self.log_exposure(base, y, X, effects, V0, offset_var, colmean)
+        rows = None
+        y_cf, X_cf, memo_cf, ov_cf = y, X, memo, offset_var
+        if split is not None:
+            rows = split.rows
+            V0 = V0[rows]
+            y_cf, X_cf, memo_cf = _take_rows(y, rows), split.X, self._split_memo(split)
+            if jnp.ndim(offset_var) >= 1:  # a per-row variance (covariate blocks)
+                ov_cf = jnp.asarray(offset_var)[rows]
+        k = V0.shape[0]
         if self.offset_law == "gaussian":
             phi = jnp.exp(-0.5 * V0[:, None] * tau[None, :] ** 2).astype(jnp.complex128)
-            return SpectralAux(y, phi, V0, tau, wq, psi, lex)
+            return SpectralAux(y, phi, V0, tau, wq, psi, lex, rows)
         if self.offset_law == "point":
             # the plug-in: every offset (the effects' AND the intercept's) at its mean
-            zero = jnp.zeros(n)
-            return SpectralAux(y, jnp.ones((n, tau.shape[0]), jnp.complex128), zero, tau, wq,
-                               psi, lex)
-        phi, V = self.mixture_cf(base, y, X, effects, design, tau, wq, psi,
-                                 offset_var=offset_var, colmean=colmean, keys=keys,
-                                 cache=memo)
-        return SpectralAux(y, phi, V, tau, wq, psi, lex)
+            return SpectralAux(y, jnp.ones((k, tau.shape[0]), jnp.complex128), jnp.zeros(k),
+                               tau, wq, psi, lex, rows)
+        phi, V = self.mixture_cf(base, y_cf, X_cf, effects, design, tau, wq, psi,
+                                 offset_var=ov_cf, colmean=colmean, keys=keys,
+                                 cache=memo_cf)
+        return SpectralAux(y, phi, V, tau, wq, psi, lex, rows)
 
     def mixture_cf(self, base, y, X, effects, design, tau, wq, psi, offset_var=0.0,
                    colmean=None, keys=None, cache=None):
@@ -2505,14 +2668,28 @@ class CharFnSpectral(CharFnOffset):
 
         return build
 
-    def kernel_design(self, design, aux, base, law, floor=None):
+    def kernel_design(self, design, aux, base, law, floor=None, n_rows=None):
         """The design the kernel runs on for this update: `design` itself, except that a
         `DenseDesign` or `SparseDesign` under `dense_kernel="chebyshev"` gets the smallest
         ladder N (at least `floor`'s) whose estimated collapse error at `law = (m, v)` is
         within `cheb_tol` (`cheb_error`, O(N p ntau) per rung), or stays exact past the
         ladder (and, sparse and centered, under the Gaussian reference).
         The engine calls it again at the solved `(m, v)`; the same design back means
-        the solve stands."""
+        the solve stands.
+        On a `RowSplit` it picks the collapse of the split's Fourier design, with the
+        ladder capped as for the whole design (`n_rows`): the split then runs the same
+        kernel the unsplit fit would, on fewer rows. (Capped at its own rows, it would
+        turn to the exact kernel sooner, and the exact kernels do not profile the prior
+        variance.)"""
+        if isinstance(design, RowSplit):
+            inner = None if floor is None else floor.fourier
+            n_all = max(int(a.shape[0]) for a in jax.tree_util.tree_leaves(aux.y)
+                        if jnp.ndim(a) >= 1)
+            kd = self.kernel_design(design.fourier, _fourier_aux(aux), base, law, inner,
+                                    n_rows=n_all)
+            if floor is not None and kd is inner:
+                return floor
+            return design if kd is design.fourier else design._replace(fourier=kd)
         if not isinstance(design, (DenseDesign, SparseDesign)) or self.dense_kernel == "exact":
             return design
         if isinstance(floor, (DenseDesign, SparseDesign)):
@@ -2530,7 +2707,7 @@ class CharFnSpectral(CharFnOffset):
         amp = jnp.abs(aux.phi) + (0.0 if zeta is None else jnp.abs(zeta))
         wabs = amp.T @ sw  # sum_i s_i (|W_ik| + |Z_ik|)
         lo = 0 if floor is None else floor.theta.shape[0]
-        for N in cheb_ladder(n, self.cheb_min_gain):
+        for N in cheb_ladder(n if n_rows is None else n_rows, self.cheb_min_gain):
             if N < lo:
                 continue
             cd = floor if (floor is not None and N == lo) else cheb_design(design, N)
@@ -2547,6 +2724,7 @@ class CharFnSpectral(CharFnOffset):
         reached ntau = 8193 with a 3e-9 difference)."""
         tol = self.alias_tol
         if aux is not None:
+            aux = _fourier_aux(aux)
             n, ntau = aux.phi.shape
             ns = float(jnp.sum(_scale_abs(base, aux.y, n)))
             tol = max(tol, 8.0 * 2.2e-16 * (1.0 + ns) * ntau)
@@ -2558,5 +2736,5 @@ class CharFnSpectral(CharFnOffset):
         includes their component shifts (`_offset_extent`)."""
         ext = (float(jnp.max(jnp.abs(jnp.asarray(offset)))) if y is None
                else _offset_extent(base, y, offset))
-        reach = _reach(ext, design, m, v, V, self.kappa)
+        reach = _reach(ext, _fourier_design(design), m, v, V, self.kappa)
         self._mark.value = max(self._mark.value, reach - ext)

@@ -18,6 +18,7 @@ from scipy.optimize import minimize
 from gibss.cf_spectral import (
     CharFnSpectral,
     Reference,
+    RowSplit,
     cheb_design,
     glm_spectral_ser,
     spectral_null_loglik,
@@ -151,7 +152,7 @@ def _brute_ser(X, yaux, eta, V, pv, base, others):
                      - null - kl)
 
         r = minimize(negF, [0.0, 0.5 * np.log(pv)], method="Nelder-Mead",
-                     options=dict(xatol=1e-10, fatol=1e-13, maxiter=4000))
+                     options={"xatol": 1e-10, "fatol": 1e-13, "maxiter": 4000})
         out.append((r.x[0], np.exp(2 * r.x[1]), -r.fun))
     return np.array(out), null
 
@@ -297,9 +298,44 @@ def test_binomial_trials_equal_expanded_bernoulli():
     Xe = np.repeat(X, trials.astype(int), axis=0)
     ye = np.concatenate([np.r_[np.ones(int(k)), np.zeros(int(t - k))]
                          for k, t in zip(y, trials)])
-    kw = dict(family="cloglog", method="cf_cavi_spectral", L=1, center=False)
+    kw = {"family": "cloglog", "method": "cf_cavi_spectral", "L": 1, "center": False}
     a = fit_glm_susie(X, y, trials=trials, **kw).single_effects[0]
     b = fit_glm_susie(Xe, ye, **kw).single_effects[0]
     np.testing.assert_allclose(a.alpha, b.alpha, atol=1e-6)
     np.testing.assert_allclose(a.mu, b.mu, atol=1e-6)
     np.testing.assert_allclose(a.var, b.var, atol=1e-6)
+
+
+@pytest.mark.parametrize("kind", ["binary", "dense"])
+def test_row_split_matches_the_unsplit_kernel(kind):
+    """One SER on cloglog rows where 30% of rows carry G and the rest only the rate term,
+    two other effects and a per-row Gaussian variance in the offset (mixture law): the
+    Fourier sums over the G rows alone
+    (`RowSplit`) give the plain kernel's q, ELBO and null."""
+    rng = np.random.default_rng(7)
+    n, p = 120, 5
+    X = (rng.random((n, p)) < 0.3) * 1.0 if kind == "binary" else rng.normal(size=(n, p))
+    Xj = jnp.asarray(X - X.mean(axis=0))
+    s = (rng.random(n) < 0.3) * 1.0
+    y = (jnp.asarray(s), jnp.asarray(s), jnp.asarray(rng.normal(size=n)),
+         jnp.asarray(np.where(s > 0, -np.inf, rng.normal(size=n))))
+    others = [(np.full(p, 1.0 / p), 0.3 * rng.normal(size=p), np.full(p, 0.05))
+              for _ in range(2)]
+    offset = jnp.asarray(0.5 * rng.normal(size=n))
+    ov = jnp.asarray(0.1 * rng.random(n))  # a per-row offset variance (covariate blocks)
+    base = HazardRows()
+    sm = CharFnSpectral()
+    ref = sm.ref_for(base)
+    out = {}
+    for split in (False, True):
+        design = sm.design(Xj)
+        if split:
+            design = sm.row_split(design, Xj, None, base, y)
+            assert isinstance(design, RowSplit)
+        aux = sm.build_spectral_aux(base, y, Xj, others, offset, design,
+                                    (jnp.zeros(p), jnp.zeros(p)), offset_var=ov,
+                                    keys=[0, 1], ntau=129)
+        m, v, er, _, _ = glm_spectral_ser(design, aux, offset, 1.0, base, ref)
+        out[split] = (m, v, er, spectral_null_loglik(aux, offset, base, ref))
+    for a, b in zip(out[False], out[True]):
+        np.testing.assert_allclose(a, b, rtol=1e-10, atol=1e-10)

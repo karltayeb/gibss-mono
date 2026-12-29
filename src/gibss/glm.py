@@ -16,7 +16,6 @@ so it is estimated the usual way, before the effects.
 from __future__ import annotations
 
 import functools
-
 import math
 from dataclasses import dataclass, field, replace
 from functools import partial
@@ -24,6 +23,24 @@ from functools import partial
 import jax
 import jax.numpy as jnp
 
+from ._numerics import _gh_rule
+from .cf_offset import CharFnOffset, CharFnSelfNorm
+from .cf_spectral import (
+    CharFnSpectral,
+    DenseDesign,
+    SparseDesign,
+    _fourier_design,
+    glm_spectral_ser,
+    glm_spectral_ser_grid,
+    glm_spectral_ser_profiled,
+    ones_design,
+    prior_variance_grid,
+    row_terms,
+    row_terms_error,
+    ser_profile_value,
+    spectral_null_loglik,
+)
+from .covariate_blocks import block_kl, block_prior_em, profile_block_variance
 from .engine import (
     GIBSSState,
     MeanMessage,
@@ -35,29 +52,12 @@ from .engine import (
     subtract_message_index_step,
     to_numpy_state_step,
 )
-from ._numerics import _gh_rule
-from .covariate_blocks import block_kl, block_prior_em, profile_block_variance
-from .cf_offset import CharFnOffset, CharFnSelfNorm
-from .sampled_offset import (
-    SampledOffset,
-    glm_sampled_ser,
-    sample_offset_deviations,
-    within_offset_variance,
+from .linear import (  # noqa: F401 (prep_data re-export)
+    is_bcoo,
+    prep_data,
+    update_prior_variance_index_step,
 )
-from .cf_spectral import (
-    DenseDesign,
-    SparseDesign,
-    glm_spectral_ser_grid,
-    glm_spectral_ser_profiled,
-    prior_variance_grid,
-    ser_profile_value,
-    CharFnSpectral,
-    glm_spectral_ser,
-    ones_design,
-    row_terms,
-    row_terms_error,
-    spectral_null_loglik,
-)
+from .operators import CenteredOperator, DenseOperator, as_operator
 from .poisson_offset import (
     PoissonLogNormalOffset,
     PoissonSelfNormOffset,
@@ -69,12 +69,6 @@ from .poisson_offset import (
     log_kappa_q1_sparse,
     log_kappa_sparse,
 )
-from .linear import (  # noqa: F401 (prep_data re-export)
-    is_bcoo,
-    prep_data,
-    update_prior_variance_index_step,
-)
-from .operators import CenteredOperator, DenseOperator, as_operator
 from .response import (
     Bernoulli,
     Binomial,
@@ -104,6 +98,12 @@ from .response_ser import (
     glm_vi_gh_ser,
     glm_vi_profile_ser,
     glm_vi_ser,
+)
+from .sampled_offset import (
+    SampledOffset,
+    glm_sampled_ser,
+    sample_offset_deviations,
+    within_offset_variance,
 )
 
 __all__ = [
@@ -562,9 +562,13 @@ def predictor_log_mgf(data, state):
 
 def _response_aux(data):
     """The per-row observation leaf the kernels receive as `aux` (or as its first leaf):
-    `y` for a plain-observation family, the pair `(y, n_trials)` for Binomial. Follows the
+    `y` for a plain-observation family, the pair `(y, n_trials)` for Binomial, or the
+    data's `response_rows` when it carries them (a tuple of per-row arrays). Follows the
     data: a `n_trials` field on `data` selects the pair (`initialize_state` checks that it
     matches the response). Everything downstream broadcasts it leaf-wise."""
+    rows = getattr(data, "response_rows", None)
+    if rows is not None:  # a structured per-row leaf (the transformation model's rows)
+        return rows
     y = jnp.asarray(data.y)
     n_trials = getattr(data, "n_trials", None)
     if n_trials is not None:
@@ -2269,6 +2273,8 @@ def _spectral_solve(data, state, keys, offset, design, law, prior_variance, offs
     ]
     cbar = getattr(data, "column_center", None)
     y = _response_aux(data) if y is None else y
+    # rows with no cumulant term (cloglog rows with only a rate term) skip the grid
+    design = sm.row_split(design, data.X, cbar, base, y)
     ntau = None
     for _ in range(sm.max_refits + 1):
         aux = sm.build_spectral_aux(
@@ -2279,12 +2285,12 @@ def _spectral_solve(data, state, keys, offset, design, law, prior_variance, offs
         # solved (m, v): a larger N (or the exact kernel) re-solves on the same aux
         kd = sm.kernel_design(design, aux, base, law)
         while True:  # N only grows and the exact kernel is a fixed point: terminates
-            if (profile is not None and "grid" in profile
-                    and not isinstance(kd, (DenseDesign, SparseDesign))):
+            exact = isinstance(_fourier_design(kd), (DenseDesign, SparseDesign))
+            if profile is not None and "grid" in profile and not exact:
                 out = glm_spectral_ser_grid(
                     kd, aux, offset, prior_variance, init, profile["grid"],
                     profile.get("scale"), base, ref)
-            elif profile is not None and not isinstance(kd, (DenseDesign, SparseDesign)):
+            elif profile is not None and not exact:
                 out = glm_spectral_ser_profiled(
                     kd, aux, offset, prior_variance, init, profile["lo"], profile["hi"],
                     profile.get("scale"), base, ref)
