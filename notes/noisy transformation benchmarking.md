@@ -79,5 +79,5 @@ The cold runs pay for XLA compiles. A benchmark loop over datasets of one shape 
 
 - **A near-null effect can show a moderate PIP.** In one exact Gumbel-min fit, effect 4 had SER log BF 0.08 but put alpha 0.24 on a null feature, whose log BF of 3.9 is typical for the top of 197 nulls. That is SuSiE's posterior, not an error. Report credible sets filtered on the effect's log BF, as susieR does, or rank by PIP.
 - **The outer cuts drift.** Cuts above or below all the data go towards +-inf (the MLE), and L-BFGS-B creeps along those flat directions. The likelihood and the effects are unaffected. h there is arbitrary, so don't compare h beyond the data's range.
-- **Dense X is the tested path for the noisy fit.** `offset_rule` and the windowed rows support a sparse BCOO design (the rule's tests cover sparse centred designs), but no noisy end-to-end fit has run on one yet.
+- **A sparse X works.** Pass a BCOO design. At n = 300, p = 30 the sparse and dense noisy fits agree: ELBOs to 2e-6, log BFs to 1e-9 (Gumbel-max), 8e-6 (logistic) and 4e-5 (probit), all within the 1e-4 ELBO stopping tolerance. No sparse benchmark-sized run yet.
 - **No atom dropping yet.** Every atom within 7 se stays in the row. That's up to 64 per row (`max_window`), which bounds the cost per row.
