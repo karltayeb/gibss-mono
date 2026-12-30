@@ -296,7 +296,7 @@ def test_normal_fit_recovers_signal():
     hi = np.where(left, np.where(y > c, np.inf, c), np.where(y <= c, y, np.inf))
     st = TM.fit_transformation_susie(X, lo, hi, error="normal", L=2, covariates=z)
     fs = st.family_state
-    assert fs.route == "spectral" and st.converged
+    assert fs.route == "windowed" and st.converged
     assert np.all(np.diff(fs.elbo_history) > -1e-6)
     assert 0.4 < float(fs.covariate_blocks[0].mean[0]) < 1.0
     pip = 1.0 - np.prod([1.0 - e.alpha for e in st.single_effects], axis=0)

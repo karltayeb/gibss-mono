@@ -30,9 +30,14 @@ constant, so their effect updates are the existing kernels on per-row aux built 
   * normal: `windowed_rows.NormalWindowedRows` on the CF kernel. The normal rows'
     curvature does not decay (log Phi is quadratic in its tail), so they enter through
     their windowed curvature, which agrees with the row wherever eta has mass (the window
-    widens with eta's reach, `_cover_window`), with every offset law and every design
-    collapse. `route="vi"` keeps the older path: `response.CensoredNormalRows` on the
-    Gaussian-VI kernel by GH over the Gaussian offset (no mixture law there).
+    follows eta's reach, `_cover_window`, and Tmax is measured, `_fit_tmax`), with every
+    offset law and every design collapse: `route="windowed"`, the normal law's default.
+    `route="vi"` keeps the older path: `response.CensoredNormalRows` on the Gaussian-VI
+    kernel by GH over the Gaussian offset (no mixture law there).
+  * any law on `route="windowed"`: the logistic and Gumbel rows windowed the same way
+    (`windowed_rows`), the Gumbel rows' exponential tail as the kernel's exposure term.
+    The same model as their default routes, for checks and as the path for rows with no
+    closed form.
 
 Approximations, named:
 
@@ -56,6 +61,7 @@ Approximations, named:
 from __future__ import annotations
 
 import math
+import warnings
 from dataclasses import dataclass, field, replace
 from functools import partial
 from typing import Any, NamedTuple
@@ -71,7 +77,6 @@ from .cf_spectral import (
     CharFnSpectral,
     Reference,
     _row_bucket,
-    _umax,
     ladder_ntau,
     take_matrix_rows,
 )
@@ -111,6 +116,8 @@ from .response import (
     log1mexp,
 )
 from .windowed_rows import (
+    GumbelWindowedRows,
+    LogisticWindowedRows,
     NormalWindowedRows,
     Window,
     expectation_weights,
@@ -240,13 +247,16 @@ class HLaw(NamedTuple):
 
 
 class WindowLaw(NamedTuple):
-    """The offset law for the windowed normal rows (`windowed_rows`): the zero-mean CF
-    `phi` (n, ntau) of o_i on the grid `(tau, wq)` and its variance `V` (n,)."""
+    """The offset law for the windowed rows (`windowed_rows`): the zero-mean CF `phi`
+    (n, ntau) of o_i on the grid `(tau, wq)` and its variance `V` (n,), or `phi` None for
+    the point law; `centre` (n,), the rows' window centres. The exposure term's log-MGF
+    rides in `HLaw.log_kappa`."""
 
     phi: Any
     V: Any
     tau: Any
     wq: Any
+    centre: Any
 
 
 def _cumulant(error):
@@ -287,9 +297,9 @@ def h_law(data, state, law_kind=None):
     fs = state.family_state
     kind = fs.offset_law if law_kind is None else law_kind
     n = data.X.shape[0]
+    if fs.route == "windowed":
+        return _windowed_law(data, state, kind, n)
     if fs.error == "normal":
-        if fs.route == "spectral":
-            return _windowed_law(data, state, kind, n)
         return _normal_law(state, kind, n)
     cumulant = _cumulant(fs.error)
     need = _needs_cumulant(fs.error, data.design)
@@ -350,40 +360,62 @@ def _effects(state):
             for e in state.single_effects]
 
 
-def _eta_reach(data, state, kappa=8.0):
-    """How far eta_i = m_i + o_i reaches from 0 under the exact mixture law (the widest
-    of the three): every effect's largest live shift plus `kappa` sd of the whole offset.
-    The windowed rows' flat part must cover it."""
-    u = _umax(CharFnSpectral().design(data.X, getattr(data, "column_center", None)))
-    shift, var = 0.0, float(jnp.max(jnp.asarray(glm._offset_var(state, True)) + jnp.zeros(())))
-    for alpha, mu, _ in _effects(state):
-        live = alpha > 1e-10
-        shift += float(jnp.max(jnp.where(live, u * jnp.abs(mu), 0.0)))
-    m = float(jnp.max(jnp.abs(_z(state))))
-    return m + shift + kappa * math.sqrt(var)
+def _row_absmax(data):
+    """`max_j |x_ij|` per row (n,) of the design as the kernel reads it (a sparse design's
+    column means taken out: its zeros read `-colmean_j`)."""
+    X = data.X
+    cm = getattr(data, "column_center", None)
+    n = X.shape[0]
+    if isinstance(X, jsparse.BCOO):
+        r, j = X.indices[:, 0], X.indices[:, 1]
+        cmj = 0.0 if cm is None else jnp.asarray(cm)[j]
+        nz = jax.ops.segment_max(jnp.abs(X.data - cmj), r, num_segments=n)
+        zero = 0.0 if cm is None else jnp.max(jnp.abs(jnp.asarray(cm)))
+        return jnp.maximum(jnp.where(jnp.isfinite(nz), nz, 0.0), zero)
+    Xd = jnp.asarray(X)
+    if cm is not None:
+        Xd = Xd - jnp.asarray(cm)[None, :]
+    return jnp.max(jnp.abs(Xd), axis=1)
+
+
+def _row_reach(data, state, kappa=8.0):
+    """Per row, how far eta_i strays from its mean m_i in any effect update, the h-step
+    or the ELBO (n,): `kappa` sd of the whole offset plus the effect being updated at its
+    widest, `max_j |x_ij|` times the widest `|mu_lj| + kappa sd_lj` over every effect and
+    feature (null features included: their posterior sits near the prior). The windowed
+    rows' flat part must cover it about the row's centre (`_cover_window`)."""
+    n = data.X.shape[0]
+    V = jnp.zeros(n) + jnp.asarray(glm._offset_var(state, True))
+    wide = 0.0
+    for _, mu, var in _effects(state):
+        wide = max(wide, float(jnp.max(jnp.abs(mu) + kappa * jnp.sqrt(jnp.maximum(var, 0.0)))))
+    return kappa * jnp.sqrt(V) + _row_absmax(data) * wide
 
 
 def _windowed_law(data, state, kind, n):
-    """The windowed normal rows' law: one node at the mean (point; `E g = g(m)`), or the
-    zero-mean CF of the moment-matched Gaussian (gaussian) or of the exact mixture
-    (mixture) on a grid with the window's Tmax and a period past the window and the
-    offsets' reach (`WindowLaw`)."""
+    """The windowed rows' law: the point law (`E g = g(m)`), or the zero-mean CF of the
+    moment-matched Gaussian (gaussian) or of the exact mixture (mixture) on a grid with
+    the window's Tmax and a period past each row's window and reach (`WindowLaw`); with
+    the offset's log-MGF for the exposure term."""
     fs = state.family_state
+    centre = fs.centres
     if kind == "point":
-        return HLaw(offset=_point_law(), log_kappa=jnp.zeros(n))
-    w = fs.window
-    reach = _eta_reach(data, state)
-    # E g~(m + o): the Fourier sum reads |m - x_g + o| up to |m| + half + reach
-    ntau = ladder_ntau(math.ceil(2.2 * (w.half + reach) * w.Tmax / (2.0 * math.pi)) + 1)
+        return HLaw(offset=WindowLaw(None, None, None, None, centre), log_kappa=jnp.zeros(n))
+    w = fs.response.base.window
+    m = _z(state)
+    # E g~(m + o): the Fourier sum reads |m - x_g + o| up to |m - x0| + half + reach
+    ext = float(jnp.max(jnp.abs(m - centre) + _row_reach(data, state))) + w.half
+    ntau = ladder_ntau(math.ceil(2.2 * ext * w.Tmax / (2.0 * math.pi)) + 1)
     tau, wq, _ = Reference("null", cumulant="spectrum", Tmax=w.Tmax).grid(w.Tmax, ntau)
     if kind == "gaussian":
         V = jnp.zeros(n) + jnp.asarray(glm._offset_var(state, True))
-        return HLaw(offset=WindowLaw(gaussian_cf(V, tau), V, tau, wq), log_kappa=jnp.zeros(n))
+        return HLaw(offset=WindowLaw(gaussian_cf(V, tau), V, tau, wq, centre),
+                    log_kappa=0.5 * V)
     effects = _effects(state)
     ov = glm._nuisance_var(fs) + TG._blocks_var(fs)
-    key = (data, tuple(a for e in effects for a in e), ntau)
+    key = (data, tuple(a for e in effects for a in e), ntau, centre)
     hit = fs.law_memo.get("window")
-    if (hit is not None and hit[0][0] is data and hit[0][2] == ntau
+    if (hit is not None and hit[0][0] is data and hit[0][2] == ntau and hit[0][3] is centre
             and len(hit[0][1]) == len(key[1])
             and all(a is b for a, b in zip(hit[0][1], key[1]))
             and np.array_equal(np.asarray(hit[1]), np.asarray(ov))):
@@ -393,7 +425,12 @@ def _windowed_law(data, state, kind, n):
     phi, V = sm.mixture_cf(Bernoulli(), jnp.zeros(n), data.X, effects,
                            sm.design(data.X, colmean), tau, wq, jnp.ones_like(tau),
                            offset_var=ov, colmean=colmean)
-    out = HLaw(offset=WindowLaw(phi, jnp.zeros(n) + V, tau, wq), log_kappa=jnp.zeros(n))
+    if isinstance(data.X, jsparse.BCOO):
+        logk = log_kappa_sparse(data.X, effects, offset_var=ov, colmean=colmean)
+    else:
+        logk = log_kappa_dense([(data.X,) + e for e in effects], n, offset_var=ov)
+    out = HLaw(offset=WindowLaw(phi, jnp.zeros(n) + V, tau, wq, centre),
+               log_kappa=jnp.zeros(n) + logk)
     fs.law_memo["window"] = (key, ov, out)
     return out
 
@@ -405,30 +442,59 @@ COVARIATE_PRIOR_VARIANCE = 1e6
 # GH nodes over the Gaussian offset for the normal rows on the vi route
 NORMAL_GH_ORDER = 20
 
-# the windowed normal rows' window (`windowed_rows.Window`): the curvature's spectrum is
-# below 1e-11 by t = 8 for every censoring type, so Tmax = 10 has headroom
-NORMAL_WINDOW = Window(R=12.0, sigma=1.0, Tmax=10.0)
+# the windowed rows' starting window (`windowed_rows.Window`): R and Tmax then move with
+# the fit (`_cover_window`, `_fit_tmax`)
+DEFAULT_WINDOW = Window(R=12.0, sigma=1.0, Tmax=8.0)
+# the largest Tmax `_fit_tmax` doubles to
+MAX_TMAX = 256.0
 
 
 # ---------------------------------------------------------------- expected rows
 
 
-@partial(jax.jit, static_argnums=0, static_argnames="window")
-def expected_rows(error, h_lo, h_hi, m, law, exact, has_lo, has_hi, window=None):
+def windowed_params(error, h_lo, h_hi, exact, has_lo, has_hi):
+    """The windowed rows' params (`windowed_rows`) at the bounds, in the kernel's frame:
+    the bounds themselves (normal), `(y, s1, c1, s2, c2, const)` (logistic) or `(y, s,
+    c, log_w, const)` (the Gumbel laws, `log_w = -inf` for no exposure term)."""
+    if error == "normal":
+        return (h_lo, h_hi, exact, has_lo, has_hi)
+    if error == "logistic":
+        lin, const = kernel_rows(error, h_lo, h_hi, exact, has_lo, has_hi)
+        return tuple(lin) + (const,)
+    (y, s, c, log_w), _, const = kernel_rows(error, h_lo, h_hi, exact, has_lo, has_hi)
+    return (y, s, c, log_w, const)
+
+
+def _windowed_row(error, window):
+    if error == "normal":
+        return NormalWindowedRows(window)
+    if error == "logistic":
+        return LogisticWindowedRows(window)
+    return GumbelWindowedRows(window)
+
+
+@partial(jax.jit, static_argnums=0, static_argnames="row")
+def expected_rows(error, h_lo, h_hi, m, law, exact, has_lo, has_hi, row=None):
     """Per row, `E log P(Y_i in (L_i, R_i] | eta_i)` over eta_i = m_i + o_i under the
     `HLaw` (the exact rows' log h' left out), in the kernel's frame (`m` is eta~'s mean
     for Gumbel-min): the linear term exactly, each cumulant by `twogroup.expect_cumulant`,
-    the rate term by the offset's MGF; the normal rows by GH over the offset, or under a
-    `WindowLaw` exactly through their windowed curvature (`window`)."""
-    if error == "normal" and isinstance(law.offset, WindowLaw):
-        row = NormalWindowedRows(window)
-        params = (h_lo, h_hi, exact, has_lo, has_hi)
-        _, c, _ = row.build(params)
-        g_m = row._ll(params, m)[0]
+    the rate term by the offset's MGF; the normal rows by GH over the offset. Under a
+    `WindowLaw`, the windowed rows `row` (`windowed_rows`) of any law, through their
+    windowed curvature, and their exposure term by the offset's MGF."""
+    if isinstance(law.offset, WindowLaw):
+        params = windowed_params(error, h_lo, h_hi, exact, has_lo, has_hi)
         lw = law.offset
-        wts = expectation_weights(lw.phi, lw.V, m, lw.tau, lw.wq, -window.half, window.step,
-                                  window.size)
-        return windowed_expectation(g_m, c, wts)
+        val = row.derivs(params, m)[0]
+        if lw.phi is not None:
+            c = row.build(params, lw.centre)[1]
+            win = row.window
+            wts = expectation_weights(lw.phi, lw.V, m, lw.tau, lw.wq, lw.centre - win.half,
+                                      win.step, win.size)
+            val = windowed_expectation(val, c, wts)
+        lr = row.log_rate(params)
+        if lr is not None:
+            val = val - jnp.exp(m + lr + law.log_kappa)
+        return val
     if error == "normal":
         o = law.offset.sd * law.offset.nodes  # (k, n) or (k, 1)
         ll, _, _ = CensoredNormalRows().terms(
@@ -451,17 +517,22 @@ def expected_rows(error, h_lo, h_hi, m, law, exact, has_lo, has_hi, window=None)
     return val.at[r].add(-s[r] * TG.expect_cumulant(law.offset, (m + c)[r], cumulant))
 
 
-@partial(jax.jit, static_argnums=0, static_argnames="window")
-def _h_terms(error, h_lo, h_hi, m, law, masks, window=None):
+@partial(jax.jit, static_argnums=0, static_argnames="row")
+def _h_terms(error, h_lo, h_hi, m, law, masks, row=None):
     return elementwise_terms(
-        lambda u, v: expected_rows(error, u, v, m, law, *masks, window=window), h_lo, h_hi)
+        lambda u, v: expected_rows(error, u, v, m, law, *masks, row=row), h_lo, h_hi)
 
 
-def _row_values(error, design, theta, m, law, window=None):
+def _row_values(error, design, theta, m, law, row=None):
     theta = jnp.asarray(theta)
     h_lo, h_hi = design.ends(theta)
     return expected_rows(error, h_lo, h_hi, m, law, design.exact, design.has_lo,
-                         design.has_hi, window=window)
+                         design.has_hi, row=row)
+
+
+def _rows_of(fs):
+    """The windowed rows (`fs.response.base`) on the windowed route, else None."""
+    return fs.response.base if fs.route == "windowed" else None
 
 
 # ---------------------------------------------------------------- data and state
@@ -513,9 +584,14 @@ class TransformationFamilyState(glm.GLMFamilyState):
     the Poisson route's log w, both rebuilt whenever theta moves."""
 
     error: str = "logistic"
-    route: str = "spectral"  # "spectral" | "poisson" | "vi"
-    # the normal rows' window on the spectral route (`windowed_rows.Window`), else None
-    window: Any = None
+    route: str = "spectral"  # "spectral" | "windowed" | "poisson" | "vi"
+    # the windowed route: each row's window centre (n,) (the window itself is on the rows,
+    # `response.base.window`), a counter bumped whenever the window moves (the ELBO is then
+    # rebased, `check_convergence_step`), and the truncation tolerance for Tmax, in nats
+    # over all rows (`_fit_tmax`; a bound, well under `elbo_tolerance`)
+    centres: Any = None
+    window_epoch: int = 0
+    window_tol: float = 1e-6
     offset_law: str = "mixture"
     theta: Any = None
     transformation: Any = None  # monotone_spline.Transformation, for predict_h
@@ -550,7 +626,7 @@ class TransformationFamilyState(glm.GLMFamilyState):
 
 def _route(error, design):
     if error == "normal":  # the windowed rows on the CF kernel
-        return "spectral"
+        return "windowed"
     return "poisson" if not _needs_cumulant(error, design) else "spectral"
 
 
@@ -566,14 +642,13 @@ def _response_for(error, route, offset_law, window=None):
             raise ValueError(
                 "route='vi' integrates the normal rows' other effects as one Gaussian "
                 "(offset_law='gaussian', gIBSS-GO) or at their mean ('point'); the exact "
-                "mixture law is on the default route (route='spectral', the windowed rows).")
+                "mixture law is on the default route (route='windowed').")
         if offset_law == "point":
             return CensoredNormalRows(), "vi_gh"
         return Smoothed(CensoredNormalRows(), GH(order=NORMAL_GH_ORDER)), "vi"
+    if route == "windowed":
+        return Smoothed(_windowed_row(error, window), CharFnSpectral(offset_law=offset_law)), None
     if route == "spectral":
-        if error == "normal":
-            return Smoothed(NormalWindowedRows(window),
-                            CharFnSpectral(offset_law=offset_law)), None
         base = SoftplusRows() if error == "logistic" else HazardRows()
         return Smoothed(base, CharFnSpectral(offset_law=offset_law)), None
     if offset_law == "point":
@@ -588,8 +663,9 @@ def _with_h(fs, data, theta):
     d = data.design
     theta = jnp.asarray(theta)
     rows = kernel_rows(fs.error, *d.ends(theta), d.exact, d.has_lo, d.has_hi)
-    if fs.route == "spectral" and fs.error == "normal":
-        return replace(fs, theta=theta, rows=fs.response.base.build(rows[0]))
+    if fs.route == "windowed":
+        params = windowed_params(fs.error, *d.ends(theta), d.exact, d.has_lo, d.has_hi)
+        return replace(fs, theta=theta, rows=fs.response.base.build(params, fs.centres))
     if fs.route in ("spectral", "vi"):
         return replace(fs, theta=theta, rows=rows[0])
     return replace(fs, theta=theta, glm_offset=rows[0][3])
@@ -609,8 +685,8 @@ def _maximize(data, fs, m, law):
     d = data.design
     masks = (d.exact, d.has_lo, d.has_hi)
     m = jnp.asarray(m)
-    return maximize_h(d, lambda a, b: _h_terms(fs.error, a, b, m, law, masks,
-                                               window=fs.window),
+    row = _rows_of(fs)
+    return maximize_h(d, lambda a, b: _h_terms(fs.error, a, b, m, law, masks, row=row),
                       fs.theta, penalty=fs.penalty)
 
 
@@ -624,21 +700,70 @@ def update_h_step(data, state):
     fit = maximize_h_at(data, state)
     fs = _with_h(fs, data, fit.theta)
     fs = replace(fs, h_iterations=list(fs.h_iterations) + [fit.iterations])
-    return replace(state, family_state=fs)
+    return replace(state, family_state=_fit_tmax(data, fs))
+
+
+def _with_window(fs, data, window=None, centres=None):
+    """`fs` with the windowed rows on a new window and/or centres, the rows rebuilt and
+    the window epoch bumped."""
+    base = fs.response.base
+    if window is not None:
+        base = replace(base, window=window)
+    fs = replace(fs, response=replace(fs.response, base=base),
+                 centres=fs.centres if centres is None else centres,
+                 window_epoch=fs.window_epoch + 1, law_memo={})
+    return _with_h(fs, data, fs.theta)
 
 
 def _cover_window(data, state):
-    """Widen the windowed rows' window (and rebuild the rows) when eta's reach under the
-    mixture law leaves its flat part; a no-op off the windowed route."""
+    """Keep every row's reach inside its window's flat part (`windowed_rows`): a row
+    whose mean has drifted, `|m_i - x0_i| + reach_i > R` (`_row_reach`), is recentred at
+    m_i; if a recentred row still does not fit, R widens to 1.25 times its reach. A no-op
+    off the windowed route or when every row fits."""
     fs = state.family_state
-    if fs.window is None:
+    if fs.route != "windowed":
         return state
-    reach = _eta_reach(data, state)
-    if fs.window.covers(reach):
+    w = fs.response.base.window
+    m = _z(state)
+    reach = _row_reach(data, state)
+    bad = jnp.abs(m - fs.centres) + reach > w.R
+    if not bool(jnp.any(bad)):
         return state
-    w = fs.window.widened(reach)
-    fs = replace(fs, window=w, response=replace(fs.response, base=NormalWindowedRows(w)))
-    return replace(state, family_state=_with_h(fs, data, fs.theta))
+    centres = jnp.where(bad, m, fs.centres)
+    need = float(jnp.max(jnp.abs(m - centres) + reach))
+    window = w.with_(R=1.25 * need) if need > w.R else None
+    return replace(state, family_state=_with_window(fs, data, window, centres))
+
+
+def _fit_tmax(data, fs):
+    """Double the windowed rows' Tmax until their truncation bound (`WindowedRows.
+    tail_bound`, over every row at the current h) is below `window_tol`, up to
+    `MAX_TMAX`; never lowered (a moving Tmax recompiles the kernel). It stops, with a
+    warning, where doubling no longer shrinks the bound (a roundoff floor). A no-op off
+    the windowed route."""
+    if fs.route != "windowed":
+        return fs
+    d = data.design
+    params = windowed_params(fs.error, *d.ends(jnp.asarray(fs.theta)), d.exact, d.has_lo,
+                             d.has_hi)
+    row = fs.response.base
+    T = row.window.Tmax
+    bound = row.tail_bound(params, fs.centres)
+    while T < MAX_TMAX and bound > fs.window_tol:
+        nxt = replace(row, window=row.window.with_(Tmax=2.0 * T))
+        b2 = nxt.tail_bound(params, fs.centres)
+        if b2 > 0.25 * bound:
+            # no decay past T: a roundoff floor in the rows' curvature, which a longer
+            # grid cannot remove (a smooth row's spectrum falls exponentially)
+            warnings.warn(
+                f"windowed rows: the truncation bound stalls at {bound:.1e} (> window_tol "
+                f"{fs.window_tol:.0e}) past Tmax = {T:g}; the rows' curvature is not smooth "
+                "to roundoff", stacklevel=2)
+            break
+        row, T, bound = nxt, 2.0 * T, b2
+    if T == fs.response.base.window.Tmax:
+        return fs
+    return _with_window(fs, data, row.window)
 
 
 def maximize_h_at(data, state, law_kind=None):
@@ -674,7 +799,7 @@ def update_covariate_blocks_step(data, state):
     fs = state.family_state
     if not fs.covariate_blocks:
         return state
-    if fs.route == "spectral":
+    if fs.route in ("spectral", "windowed"):
         return glm.estimate_covariate_blocks_step(data, state, y=fs.rows)
     if fs.route == "vi":
         return glm.estimate_covariate_blocks_step(replace(data, response_rows=fs.rows), state)
@@ -693,7 +818,7 @@ def compute_elbo(data, state):
     fs = state.family_state
     law = h_law(data, state, "mixture")
     ll = float(jnp.sum(_row_values(fs.error, data.design, fs.theta, _z(state), law,
-                                   window=fs.window)))
+                                   row=_rows_of(fs))))
     ll += float(data.design.log_jacobian(jnp.asarray(fs.theta)))
     kl = float(sum(float(e.kl) for e in state.single_effects))
     kl += float(sum(float(b.kl) for b in fs.covariate_blocks))
@@ -715,8 +840,18 @@ def check_convergence_step(data, prev_state, state):
     by less than `h_tolerance`. `track_elbo` records the exact ELBO under those laws too
     (a diagnostic; it builds the mixture law every sweep)."""
     fs = state.family_state
+    pfs = prev_state.family_state
+    if ((_exact_law(fs) or fs.track_elbo) and fs.elbo_history
+            and fs.window_epoch != pfs.window_epoch):
+        # the window moved this sweep: the last ELBO, rescored under the new window, so
+        # the comparison is between two values of one objective
+        pfs = _with_h(replace(pfs, response=fs.response, centres=fs.centres,
+                              window_epoch=fs.window_epoch, law_memo={}), data, pfs.theta)
+        rebased = compute_elbo(data, replace(prev_state, family_state=pfs))
+        fs = replace(fs, elbo_history=list(fs.elbo_history[:-1]) + [rebased])
     if _exact_law(fs) or fs.track_elbo:
-        fs = replace(fs, elbo_history=list(fs.elbo_history) + [compute_elbo(data, state)])
+        fs = replace(fs, elbo_history=list(fs.elbo_history) + [compute_elbo(
+            data, replace(state, family_state=fs))])
         state = replace(state, family_state=fs)
     if _exact_law(fs):
         hist = fs.elbo_history
@@ -755,14 +890,15 @@ def initialize_state(data, error, L=1, offset_law="mixture", family_state_kwargs
     p = data.X.shape[1]
     n = data.X.shape[0]
     route = _route(error, data.design) if route is None else route
-    window = NORMAL_WINDOW if (error == "normal" and route == "spectral") else None
+    fsk = {} if family_state_kwargs is None else dict(family_state_kwargs)
+    window = fsk.pop("window", DEFAULT_WINDOW) if route == "windowed" else None
     response, kernel = _response_for(error, route, offset_law, window)
     kw = {
         "response": response,
         "error": error,
         "route": route,
         "offset_law": offset_law,
-        "window": window,
+        **({"centres": jnp.zeros(n)} if route == "windowed" else {}),
         "intercept": "shared",
         "estimate_intercept": False,
         "intercept_value": 0.0,
@@ -771,7 +907,7 @@ def initialize_state(data, error, L=1, offset_law="mixture", family_state_kwargs
         # null effect's sigma^2 = 0; the profiled step reaches it at once (the spectral
         # kernel profiles by default)
         **({} if kernel is None else {"kernel": kernel, "prior_variance_method": "profile"}),
-        **({} if family_state_kwargs is None else dict(family_state_kwargs)),
+        **fsk,
     }
     tr = data.transformation
     theta0 = jnp.asarray(tr.ramp(-2.0, 2.0))  # h from -2 to 2 across the range
@@ -785,10 +921,16 @@ def initialize_state(data, error, L=1, offset_law="mixture", family_state_kwargs
         total_message=Message(jnp.zeros(n), jnp.zeros(n)),
         family_state=fs,
     )
-    point = error == "normal" or _needs_cumulant(error, data.design)
-    null = HLaw(offset=_point_law() if point else None, log_kappa=jnp.zeros(n))
+    if route == "windowed":
+        fs = _fit_tmax(data, _with_h(fs, data, theta0))  # the grid before anything compiles
+        null = HLaw(offset=WindowLaw(None, None, None, None, fs.centres),
+                    log_kappa=jnp.zeros(n))
+    else:
+        point = error == "normal" or _needs_cumulant(error, data.design)
+        null = HLaw(offset=_point_law() if point else None, log_kappa=jnp.zeros(n))
     fit = _maximize(data, fs, jnp.zeros(n), null)
-    return replace(state, family_state=_with_h(fs, data, fit.theta))
+    fs = _with_h(fs, data, fit.theta)
+    return replace(state, family_state=replace(_fit_tmax(data, fs), window_epoch=0))
 
 
 def predict_h(state, y):
@@ -863,8 +1005,9 @@ def fit_transformation_susie(
     The Gumbel laws run on the Poisson kernels when no row needs the cumulant G (exact
     plus right-censored rows for "gumbel_min", exact plus left-censored for
     "gumbel_max"), else on the Mellin kernel; `route="spectral"` forces the latter. The
-    normal rows run on the CF kernel by their windowed curvature (`windowed_rows`);
-    `route="vi"` runs them by GH on the Gaussian-VI kernel instead.
+    normal rows run on the CF kernel by their windowed curvature (`windowed_rows`,
+    `route="windowed"`); `route="vi"` runs them by GH on the Gaussian-VI kernel instead.
+    `route="windowed"` runs any law on its windowed rows.
 
     Returns the fitted GIBSSState: PIPs in `state.single_effects[l].alpha`, effects on
     X; `state.family_state.theta` and `.transformation` give h (`predict_h`)."""
