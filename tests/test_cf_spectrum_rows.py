@@ -5,7 +5,8 @@ The check is a restatement: the two-group marginal row `A(eta + llr) - A(eta)` w
 a spectrum row, `ghat_i(t) = psi(t) (1 - e^{i t llr_i})` with `psi` the logistic kernel,
 must give the kernel's answers for the component row on the same grid (the SER's fixed
 point, its log BF and aliasing estimate, `row_terms`, the null), on every design the
-kernel collapses differently: two-level, levels, dense per entry, sparse per entry.
+kernel collapses differently: two-level, levels, dense per entry, sparse per entry, and
+the Chebyshev collapse of a dense continuous design.
 """
 
 from __future__ import annotations
@@ -87,7 +88,7 @@ def _problem(layout, seed=0, n=40, p=6):
     rng = np.random.default_rng(seed)
     if layout == "levels":
         B = rng.integers(0, 3, size=(n, p)).astype(float)
-    elif layout == "continuous":
+    elif layout.startswith("continuous"):
         B = rng.normal(size=(n, p))
     else:
         B = (rng.uniform(size=(n, p)) < 0.4).astype(float)
@@ -103,11 +104,13 @@ def _problem(layout, seed=0, n=40, p=6):
     return X, others, llr, eta
 
 
-@pytest.mark.parametrize("layout", ["dense01", "bcoo", "levels", "continuous"])
+@pytest.mark.parametrize("layout", ["dense01", "bcoo", "levels", "continuous",
+                                    "continuous_cheb"])
 def test_spectrum_row_is_the_component_row(layout):
     X, others, llr, eta = _problem(layout)
     p = X.shape[1]
-    sm = CharFnSpectral(dense_kernel="exact")
+    # "continuous_cheb": the Chebyshev collapse in x, which reads the rows only through W
+    sm = CharFnSpectral(dense_kernel="chebyshev" if layout.endswith("cheb") else "exact")
     inner, spec = TwoGroupMarginal(), SpectrumOf()
     design = sm.design(X)
     law = (jnp.full(p, 2.0), jnp.full(p, 1.5))
