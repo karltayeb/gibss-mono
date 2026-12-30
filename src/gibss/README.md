@@ -287,6 +287,28 @@ and never build the mixture law (5-18x faster per sweep on binary X at n = 20000
 `covariates=Z` adds fixed covariates (no constant column) as a Gaussian factor under a
 diffuse prior; `covariate_blocks=` takes `CovariateBlock`s with their own priors.
 
+### Noisy transformation models
+
+Use [`noisy_transformation.py`](./noisy_transformation.py) when the response is measured
+with known noise, `yhat_i = y_i + N(0, se_i^2)`, and the latent `y` follows a
+transformation model. `y` sits on a fixed grid of atoms (one median `se` apart by
+default) with `h` a step function on it, so the latent level is ordinal regression and
+the likelihood of `yhat_i` is a mixture over the atoms near it.
+
+```python
+from gibss import noisy_transformation as NT
+
+state = NT.fit_noisy_transformation_susie(X, yhat, se, error="logistic")  # collapsed
+```
+
+`method="em"` keeps a mean-field q over each row's atom: it runs under every `error` and
+offset law, on the same kernels as `fit_transformation_susie`. `method="collapsed"` (the
+logistic law's default) sums the atom out: the mixture's numerator has real roots, so each
+row is a signed sum of softplus terms on the CF kernel, exact under the mixture law. EM
+inflates the evidence of the effects it keeps, narrows their posteriors and drops weak
+ones once se is not small next to the error scale; see `notes/noisy transformation em vs
+collapsed.md`.
+
 ## Family-state customization
 
 Use `family_state_kwargs` to override family-specific initialization defaults such as:
@@ -440,6 +462,8 @@ The default schedules in each family module show those extra pieces.
 - Use `transformation.fit_transformation_susie` for exact or censored responses under a
   proportional odds, proportional hazards, reverse proportional hazards or censored
   normal model.
+- Use `noisy_transformation.fit_noisy_transformation_susie` when the response carries
+  known measurement noise (`yhat`, `se`).
 - Reach for `gibss.legacy.{localjj,globaljj,irls,logistic_localtaylor}` only for
   reference / parity against the generic engine, not for new work.
 
