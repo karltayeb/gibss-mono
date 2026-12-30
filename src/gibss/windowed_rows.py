@@ -52,6 +52,8 @@ from __future__ import annotations
 import math
 from dataclasses import dataclass, field
 
+from functools import partial
+
 import jax
 import jax.numpy as jnp
 from jax.scipy.special import erf
@@ -189,6 +191,11 @@ def autodiff_derivs(loglik, params, z):
     return loglik(p, z), g1(z), jax.grad(lambda u: jnp.sum(g1(u)))(z)
 
 
+@partial(jax.jit, static_argnums=0)
+def _samples_jit(row, params, centre):
+    return row._samples(params, centre, row.window)
+
+
 @dataclass(frozen=True)
 class WindowedRows(ResponseModel):
     """A spectrum row (`cf_spectral`) given by its log-likelihood and the window.
@@ -205,10 +212,33 @@ class WindowedRows(ResponseModel):
     window: Window = field(default_factory=Window)
     softplus_rows = True
     spectral_cumulant = "spectrum"
+    # None, or the fraction of Tmax past which the spectrum is tapered to 0 (`taper`)
+    taper_from = None
 
     @property
     def spectral_Tmax(self) -> float:
         return float(self.window.Tmax)
+
+    def taper(self, tau):
+        """The spectrum's taper on the frequencies `tau`: 1 below `taper_from` Tmax, then
+        a C-infinity step to 0 at Tmax (every derivative vanishing at both ends). A row
+        whose spectrum still has content at Tmax (a sharp row, its Tmax set by a measured
+        error) otherwise ends the frequency integrals with a jump, and the trapezoid
+        ladder then converges only as dtau^2 (`cf_spectral`'s aliasing check never
+        passes); tapered, it converges geometrically. The taper drops the band
+        [taper_from Tmax, Tmax] smoothly, which the Tmax check measures with the rest. 1
+        everywhere when `taper_from` is None."""
+        tau = jnp.asarray(tau)
+        if self.taper_from is None:
+            return jnp.ones_like(tau)
+        a = float(self.taper_from)
+        x = jnp.clip((tau / self.window.Tmax - a) / (1.0 - a), 0.0, 1.0)
+
+        def f(u):
+            pos = u > 0.0
+            return jnp.where(pos, jnp.exp(-1.0 / jnp.where(pos, u, 1.0)), 0.0)
+
+        return 1.0 - f(x) / (f(x) + f(1.0 - x))
 
     def loglik(self, params, z):
         raise NotImplementedError
@@ -234,7 +264,7 @@ class WindowedRows(ResponseModel):
         `centre` (n,). Differentiable in the params."""
         params = tuple(jnp.asarray(p, dtype=float) for p in params)
         centre = jnp.asarray(centre, dtype=float)
-        c, a = self._samples(params, centre, self.window)
+        c, a = _samples_jit(self, params, centre)
         return (params, c, a, centre)
 
     def tail_bound(self, params, centre, ntau=257):
@@ -266,7 +296,7 @@ class WindowedRows(ResponseModel):
         _, c, _, x0 = aux
         w = self.window
         x = x0[:, None] + w.grid()[None, :]
-        psi = windowed_spectrum(c, x0 - w.half, w.step, tau)
+        psi = windowed_spectrum(c, x0 - w.half, w.step, tau) * self.taper(tau)[None, :]
         S = w.step * jnp.sum(c, axis=1)
         mu = -w.step * jnp.sum(c * x, axis=1)
         return psi, S, mu

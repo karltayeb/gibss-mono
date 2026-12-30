@@ -2580,13 +2580,13 @@ class CensoredNormalSumRows(ResponseModel):
 
 # below -_MILLS_CF_FROM, log Phi comes from the Mills ratio's continued fraction
 _MILLS_CF_FROM = 8.0
-_MILLS_CF_TERMS = 40
+_MILLS_CF_TERMS = 16
 
 
 def _mills_rest(x):
     """`r(x) = 1 / (x + 2 / (x + 3 / (x + ...)))` for x >= `_MILLS_CF_FROM` (other x are
     clamped there): the Mills ratio `phi(x) / Phi(-x) = x + r(x)` without cancellation
-    (Laplace's continued fraction, to roundoff by 40 terms at x = 8)."""
+    (Laplace's continued fraction: to roundoff by 12 terms at x = 8, against scipy)."""
     x = jnp.maximum(x, _MILLS_CF_FROM)
     t = x
     for k in range(_MILLS_CF_TERMS, 1, -1):

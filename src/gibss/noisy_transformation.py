@@ -43,10 +43,12 @@ Two fits of the same model:
     under every offset law. A Gumbel row's exponential tail (the window's top cell's
     rate, when the window stops short of the last atom) is split off as the kernel's
     exposure term without cancellation: each cell carries only its rate past the row's
-    smallest. The h-step maximizes the exact expected log-likelihood by L-BFGS-B, its
-    gradient by autodiff in row chunks (the collapsed row is not concave in h; EM's
-    curvature `sum_m r_m d^2 log pi_m`, negative semidefinite, was tried as a Newton
-    curvature and converged only linearly, as EM does, once se is not small).
+    smallest. The h-step holds q(b), so the offset law is fixed: each row's law goes on a
+    K-node Gauss rule once (`offset_rule`, exact to degree 2K - 1), and L-BFGS-B
+    maximizes `sum_ik w_ik log sum_m w_im pi_m(eta_ik)`, K row evaluations per step
+    (~75x the windowed objective's speed). The exact objective then checks the step,
+    and polishes it if the rule's error shows. (EM on the nodes, r per node, converges
+    to the same h but linearly: ~500 rounds at se ~ 1.)
 
 Both fits share the effects (the spectral CF kernel, or the Gaussian-VI kernel for the
 normal law), the covariate blocks and the offset laws with `transformation`. Under the
@@ -99,6 +101,7 @@ from .response import (
     SoftplusSumRows,
     log1mexp,
 )
+from .offset_rule import offset_rule
 from .windowed_rows import WindowedRows
 
 __all__ = [
@@ -117,8 +120,13 @@ __all__ = [
 
 METHODS = ("em", "collapsed", "windowed")
 
-# the windowed h-step: rows per autodiff chunk
+# the windowed h-step: nodes per row of the offset law's Gauss rule (`offset_rule`), and
+# rows per autodiff chunk of the exact objective's gradient (the fallback polish)
+H_NODES = 7
 H_CHUNK = 512
+# the windowed rows' Tmax is re-measured after an h-step that moves theta by more than
+# this (a smaller move cannot change the rows' spectrum materially)
+TMAX_RECHECK = 1e-3
 # the windowed rows' Tmax tolerance (nats over all rows), on the measured truncation
 # error (`transformation._fit_tmax`): a Gumbel row's cell handovers are sharp in eta, its
 # spectrum reaches t ~ 50, and the rigorous bound (which adds |psi|) is ~400x the error
@@ -513,6 +521,8 @@ class NoisyWindowedRows(WindowedRows):
 
     error: str = "logistic"
     M: int = 1
+    # a Gumbel row's cell handovers keep spectrum to Tmax: tapered (`WindowedRows.taper`)
+    taper_from = 0.75
 
     def _split(self, params):
         """(log w, cell params): each (..., M), the cells on a trailing axis, so a cell's
@@ -629,6 +639,113 @@ def _windowed_value_grad(data, fs, theta, m, law):
     return total, np.asarray(g, dtype=float)
 
 
+def offset_nodes(data, state, K=H_NODES):
+    """`(etas, weights)` (n, K): the fit's offset law (`offset_law`) on K Gauss nodes per
+    row, eta_ik = m_i + o_ik with E o_i = 0 (the point law: one node at m_i; gaussian:
+    Gauss-Hermite on the moment-matched variance; mixture: `offset_rule`, exact to degree
+    2K - 1 in o). Fixed while q(b) is, so built once per h-step."""
+    fs = state.family_state
+    m = jnp.asarray(TM._z(state))
+    n = m.shape[0]
+    if fs.offset_law == "point":
+        return m[:, None], jnp.ones((n, 1))
+    if fs.offset_law == "gaussian":
+        V = jnp.zeros(n) + jnp.asarray(glm._offset_var(state, True))
+        x, w = np.polynomial.hermite.hermgauss(K)
+        return (m[:, None] + jnp.sqrt(V)[:, None] * jnp.asarray(np.sqrt(2.0) * x),
+                jnp.broadcast_to(jnp.asarray(w / np.sqrt(np.pi)), (n, K)))
+    ov = glm._nuisance_var(fs) + TG._blocks_var(fs)
+    nodes, w = offset_rule(data.X, TM._effects(state), ov, K,
+                           colmean=getattr(data, "column_center", None))
+    nodes = nodes - jnp.sum(w * nodes, axis=1, keepdims=True)
+    return m[:, None] + nodes, w
+
+
+@partial(jax.jit, static_argnames=("error",))
+def _node_value(error, fx, theta, etas, ws):
+    """`sum_ik w_ik log p(yhat_i | eta_ik)` at theta: the collapsed objective on the
+    offset law's nodes (`offset_nodes`)."""
+    n, K = etas.shape
+    h_lo, h_hi = _ends(fx, theta)
+    has_lo, has_hi = _masks(fx)
+    tile = lambda a: jnp.tile(a, (K, 1))  # noqa: E731
+    lp = _log_pi(error, tile(h_lo), tile(h_hi), tile(has_lo), tile(has_hi), etas.T.reshape(-1))
+    logw = tile(fx.logw)
+    a = jnp.where(jnp.isfinite(logw), logw + lp, -jnp.inf)
+    return jnp.sum(ws.T.reshape(-1) * _logsumexp_rows(a))
+
+
+_node_value_and_grad = jax.jit(jax.value_and_grad(_node_value, argnums=2),
+                               static_argnames=("error",))
+
+
+def _node_h_step(data, fs, etas, ws, floor=1e-8):
+    """theta maximizing the collapsed objective on the offset law's nodes by L-BFGS-B
+    on (theta_0, increments >= floor), from the current theta; kept only if it rises.
+    K evaluations of the row `log sum_m w_m pi_m` per row and step, no spectrum."""
+    fx = data.fixed
+    th0 = np.asarray(fs.theta, dtype=float)
+    K = th0.size
+    gam0 = np.concatenate([[th0[0]], np.maximum(np.diff(th0), floor)])
+
+    def f(gam):
+        v, g = _node_value_and_grad(fs.error, fx, jnp.asarray(np.cumsum(gam)), etas, ws)
+        g = np.asarray(g, dtype=float)
+        return -float(v), -np.cumsum(g[::-1])[::-1]
+
+    v0, _ = f(gam0)
+    res = minimize(f, gam0, jac=True, method="L-BFGS-B",
+                   bounds=[(None, None)] + [(floor, None)] * (K - 1),
+                   options={"maxiter": fs.h_maxiter, "ftol": 1e-13, "gtol": 1e-7})
+    if not np.isfinite(res.fun) or res.fun > v0:
+        return th0, int(res.nit)
+    return np.cumsum(res.x), int(res.nit)
+
+
+def _node_update_h(data, state, exact, polish, tol):
+    """The collapsed methods' h-step: the node h-step (`_node_h_step`), checked on the
+    exact objective `exact(theta)`; a step that lowers it by more than `tol` (the node
+    rule's error can then matter) is polished by `polish(theta) -> (theta, iterations)`
+    on the exact objective, and the best of the three thetas kept."""
+    fs = state.family_state
+    etas, ws = offset_nodes(data, state)
+    theta, it = _node_h_step(data, fs, etas, ws)
+    f0, f1 = exact(fs.theta), exact(theta)
+    if f1 >= f0 - tol:
+        return theta, it
+    th2, it2 = polish(theta)
+    best = max([(f0, np.asarray(fs.theta)), (f1, theta), (exact(th2), th2)],
+               key=lambda c: c[0])
+    return best[1], it + it2
+
+
+def _windowed_update_h(data, state, m, law):
+    """`_node_update_h` on the windowed rows: exact under the fit's law to their
+    truncation tolerance `window_tol`, polished by `_windowed_h_step`."""
+    fs = state.family_state
+
+    def exact(th):
+        return float(jnp.sum(windowed_value(data, fs, jnp.asarray(th), m, law)))
+
+    def polish(th):
+        return _windowed_h_step(data, replace(fs, theta=jnp.asarray(th)), m, law)
+
+    return _node_update_h(data, state, exact, polish, fs.window_tol)
+
+
+def _collapsed_update_h(data, state, m, law, tol=1e-6):
+    """`_node_update_h` on the root form: exact, polished by `_collapsed_h_step`."""
+    fs = state.family_state
+
+    def exact(th):
+        return float(_collapsed_value(data.fixed, jnp.asarray(th), m, law))
+
+    def polish(th):
+        return _collapsed_h_step(data, replace(fs, theta=jnp.asarray(th)), m, law)
+
+    return _node_update_h(data, state, exact, polish, tol)
+
+
 def _windowed_h_step(data, fs, m, law, floor=1e-8):
     """theta maximizing `sum_i E log p(yhat_i | eta_i)` (exact under `law`; the collapsed
     row is not concave in h) by L-BFGS-B on (theta_0, increments >= floor) from the
@@ -664,8 +781,9 @@ class NoisyFamilyState(TM.TransformationFamilyState):
     init_rounds: int = 300
     # the approximate laws' stop also wants q(z) still (max |dr|)
     r_tolerance: float = 1e-4
-    # the collapsed h-step's L-BFGS-B iterations
-    h_maxiter: int = 200
+    # the collapsed and windowed h-steps' L-BFGS-B iterations (the cuts past the data
+    # are flat directions, which L-BFGS-B creeps along)
+    h_maxiter: int = 500
 
 
 def _response_for(error, offset_law, method="em", window=None, M=1):
@@ -768,12 +886,15 @@ def update_h_step(data, state):
     m = TM._z(state)
     law = TM.h_law(data, state)
     if fs.method == "windowed":
-        theta, it = _windowed_h_step(data, fs, m, law)
-        fs = TM._fit_tmax(data, _with(fs, data, theta), m, glm._offset_var(state, True))
+        theta, it = _windowed_update_h(data, state, m, law)
+        moved = float(np.max(np.abs(np.asarray(theta) - np.asarray(fs.theta))))
+        fs = _with(fs, data, theta)
+        if moved > TMAX_RECHECK:  # the rows' spectrum moves with h only
+            fs = TM._fit_tmax(data, fs, m, glm._offset_var(state, True))
         fs = replace(fs, h_iterations=list(fs.h_iterations) + [it])
         return replace(state, family_state=fs)
     if fs.method == "collapsed":
-        theta, it = _collapsed_h_step(data, fs, m, law)
+        theta, it = _collapsed_update_h(data, state, m, law)
         fs = _with(fs, data, theta)
     else:
         fit = _em_h_step(data, fs, m, law)
@@ -924,7 +1045,8 @@ def initialize_state(data, error, method="em", L=1, offset_law="mixture",
     null = TM.HLaw(offset=TM._point_law(), log_kappa=zero)
     em = replace(fs, method="em")
     em = replace(em, r=_em_r(data, em, em.theta, zero, null))
-    if fs.estimate_h:
+    # the collapsed methods fit the collapsed h at eta = 0 directly from the ECDF start
+    if fs.estimate_h and method == "em":
         for _ in range(fs.init_rounds):
             fit = _em_h_step(data, em, zero, null)
             r = _em_r(data, em, fit.theta, zero, null)
@@ -933,15 +1055,14 @@ def initialize_state(data, error, method="em", L=1, offset_law="mixture",
             if moved < 1e-7:
                 break
     fs = replace(fs, theta=em.theta, r=em.r)
-    if method == "collapsed" and fs.estimate_h:
-        fs = replace(fs, theta=jnp.asarray(_collapsed_h_step(data, fs, zero, null)[0]))
+    if method == "collapsed" and fs.estimate_h:  # one node per row: eta = 0
+        fs = replace(fs, theta=jnp.asarray(
+            _node_h_step(data, fs, zero[:, None], jnp.ones((n, 1)))[0]))
     if method == "windowed":
         fs = TM._fit_tmax(data, _with(replace(fs, r=None), data, fs.theta))
-        if fs.estimate_h:
-            point = TM.HLaw(offset=TM.WindowLaw(None, None, None, None, fs.centres),
-                            log_kappa=zero)
-            fs = TM._fit_tmax(data, _with(fs, data, _windowed_h_step(data, fs, zero,
-                                                                     point)[0]))
+        if fs.estimate_h:  # the collapsed fit at eta = 0 (one node per row: exact)
+            th = _node_h_step(data, fs, zero[:, None], jnp.ones((n, 1)))[0]
+            fs = TM._fit_tmax(data, _with(fs, data, th))
         fs = replace(fs, window_epoch=0)
     fs = _with(fs, data, fs.theta, fs.r)
     return GIBSSState(
@@ -974,23 +1095,33 @@ def fit_noisy_transformation_susie(
     """One-call transformation-model SuSiE on noisy observations yhat = y + N(0, se^2):
     P(y <= u | x) = F(h(u) - x b) with y on a grid of atoms and h a step function on it.
 
-    `method="windowed"` (the atom summed out, exact evidence under any `error`, by the
-    rows' windowed curvature), `"collapsed"` (the same model by its roots;
-    `error="logistic"` only, and its default) or `"em"` (mean-field over
-    the latent atom: any `error` of `transformation.fit_transformation_susie`, the default
-    for the others). EM's Bayes factors and posterior spreads are biased once se is not
-    small next to the error scale (see `notes/noisy transformation em vs collapsed.md`). `atoms` sets the grid
-    (default: `default_atoms`, one median se apart); row i keeps the atoms within `reach`
-    se_i of yhat_i, at most `max_window` of them. `offset_law`, `covariates` and
-    `covariate_blocks` are as in `fit_transformation_susie` (default "mixture", "gaussian"
-    for the normal law). A positive effect moves y up.
+    The latent atom is summed out (exact evidence) by `method="collapsed"` (its roots:
+    `error="logistic"` only, and its default) or `method="windowed"` (any `error`, by the
+    rows' windowed curvature: the default for "normal" (probit), "gumbel_max" and
+    "gumbel_min"). `method="em"` is mean-field over the atom instead: faster per sweep,
+    but its Bayes factors and posterior spreads are biased once se is not small next to
+    the error scale (see `notes/noisy transformation em vs collapsed.md`). `atoms` sets
+    the grid (default: `default_atoms`, one median se apart); row i keeps the atoms
+    within `reach` se_i of yhat_i, at most `max_window` of them. `offset_law`,
+    `covariates` and `covariate_blocks` are as in `fit_transformation_susie` (default
+    "mixture"; "gaussian" for the normal law under EM). A positive effect moves y up.
+
+    `se=None` (or every se 0) fits the exact y = yhat instead:
+    `transformation.fit_transformation_susie` on exact rows (a monotone spline h), the
+    method, atoms and window arguments unused.
 
     Returns the fitted GIBSSState: PIPs in `state.single_effects[l].alpha`;
     `state.family_state.theta` is h at the cuts between atoms
     (`state.family_state.transformation.cuts`), `.r` q(z) on each row's window (EM)."""
     error = TM._error_name(error)
+    if se is None or not np.any(np.asarray(se) > 0):
+        return TM.fit_transformation_susie(
+            X, np.asarray(yhat, dtype=float), error=error, L=L, offset_law=offset_law,
+            estimate_h=estimate_h, max_iter=max_iter, prior_variance=prior_variance,
+            family_state_kwargs=family_state_kwargs, center=center,
+            covariates=covariates, covariate_blocks=covariate_blocks)
     if method is None:
-        method = "collapsed" if error == "logistic" else "em"
+        method = "collapsed" if error == "logistic" else "windowed"
     if offset_law is None:
         offset_law = "gaussian" if (error == "normal" and method != "windowed") else "mixture"
     if offset_law not in ("point", "gaussian", "mixture"):

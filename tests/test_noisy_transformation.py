@@ -174,9 +174,18 @@ def test_em_fits_the_other_laws(error):
     y = 1.2 * X[:, 0] + eps
     se = np.full(n, 0.6)
     st = NT.fit_noisy_transformation_susie(X, y + se * rng.normal(size=n), se, error=error,
-                                           L=1, max_iter=4)
+                                           method="em", L=1, max_iter=4)
     e = st.single_effects[0]
     assert e.alpha[0] > 0.99 and e.mu[0] > 0.5
+
+
+def test_zero_noise_is_the_exact_fit():
+    """se = 0 (or None) fits the exact y: the plain transformation model's fit."""
+    rng = np.random.default_rng(10)
+    X, yhat, _ = _fit_data(rng, n=120)
+    ref = TM.fit_transformation_susie(X, yhat, error="logistic", L=1, max_iter=3)
+    st = NT.fit_noisy_transformation_susie(X, yhat, None, error="logistic", L=1, max_iter=3)
+    np.testing.assert_allclose(st.single_effects[0].alpha, ref.single_effects[0].alpha)
 
 
 @pytest.mark.parametrize("error", sorted(ROWS))

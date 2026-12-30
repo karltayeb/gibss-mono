@@ -467,6 +467,7 @@ def windowed_params(error, h_lo, h_hi, exact, has_lo, has_hi):
     return (y, s, c, log_w, const)
 
 
+@partial(jax.jit, static_argnums=0)
 def windowed_rows_expectation(row, params, m, law):
     """`E g~_i(m_i + o_i)` (n,) of the windowed rows `row` at `params` under the `HLaw`
     with a `WindowLaw` offset: the curvature samples against the law's CF (none at the
@@ -476,7 +477,9 @@ def windowed_rows_expectation(row, params, m, law):
     if lw.phi is not None:
         c = row.build(params, lw.centre)[1]
         win = row.window
-        wts = expectation_weights(lw.phi, lw.V, m, lw.tau, lw.wq, lw.centre - win.half,
+        # the tapered spectrum (`WindowedRows.taper`): the CF correction phi - 1 tapered
+        phi = 1.0 + (lw.phi - 1.0) * row.taper(lw.tau)[None, :]
+        wts = expectation_weights(phi, lw.V, m, lw.tau, lw.wq, lw.centre - win.half,
                                   win.step, win.size)
         val = windowed_expectation(val, c, wts)
     lr = row.log_rate(params)
