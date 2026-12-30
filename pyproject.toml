@@ -46,3 +46,7 @@ gseasusie = ["msigdb/*.gmt"]
 [tool.ruff.lint]
 # `l` is the SuSiE effect index everywhere (effect l of L), as in the papers
 ignore = ["E741"]
+
+[tool.ruff.lint.per-file-ignores]
+# x64 (and the optional compilation cache) must be set before the submodules import jax
+"src/gibss/__init__.py" = ["E402"]
