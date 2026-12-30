@@ -393,6 +393,9 @@ def _roots_jvp(primals, tangents):
     d = t[:, :, None] - jnp.where(fin, x, 0.0)[:, None, :]
     use = fin[:, None, :] & pairs[:, :, None]
     sh = jnp.sinh(0.5 * jnp.where(use, d, 1.0))
+    # a root on its pole to roundoff (an atom of weight ~1e-10) moves with that pole: floor
+    # |sinh| so its weight is finite and dominant instead of inf / inf
+    sh = jnp.where(jnp.abs(sh) < 1e-150, 1e-150, sh)
     a = jnp.where(use, c[:, None, :] / (4.0 * sh * sh), 0.0)
     den = jnp.sum(a, axis=2)
     W = a / jnp.where(den != 0.0, den, 1.0)[:, :, None]

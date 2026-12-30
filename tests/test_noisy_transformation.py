@@ -189,3 +189,20 @@ def test_refusals():
         NT.NoisyResponse.build(yhat, 0.0)
     with pytest.raises(ValueError, match="max_window"):
         NT.NoisyResponse.build(yhat, se, atoms=np.linspace(-5, 5, 400))
+
+
+
+def test_root_derivative_is_finite_when_a_root_sits_on_its_pole():
+    """A pole of weight 1e-20 next to a pole of the same sign puts the root between them
+    on the first pole to roundoff; the implicit derivative stays finite (it was inf / inf
+    = NaN, which stalled the collapsed h-step's line search) and the root moves with that
+    pole."""
+    x = jnp.asarray([[-1.0, 0.0, 1.0]])
+    c = jnp.asarray([[1e-20, 1.0, -0.5]])
+    kappa = jnp.asarray([0.3])
+    pairs = jnp.asarray([[True, False]])
+    fin = jnp.ones((1, 3), dtype=bool)
+    t, dt = jax.jvp(lambda xx: NT._roots(xx, c, kappa, pairs, fin), (x,),
+                    (jnp.asarray([[1.0, 0.0, 0.0]]),))
+    assert float(t[0, 0]) == -1.0  # on the pole, to roundoff
+    np.testing.assert_allclose(dt[0, 0], 1.0)
