@@ -546,7 +546,9 @@ class NoisyWindowedRows(WindowedRows):
         norate = jnp.any(live & ~jnp.isfinite(logr), axis=-1)
         return jnp.where(norate, -jnp.inf, lr)
 
-    def loglik(self, params, z):
+    def _cells(self, params, z):
+        """Per cell (..., M): live, log w, and the cell's (l, l', l'') in z, closed form
+        (the Gumbel cells net of the row's exposure term)."""
         lw, cells = self._split(params)
         z = jnp.asarray(z)[..., None]
         live = jnp.isfinite(lw)
@@ -554,7 +556,7 @@ class NoisyWindowedRows(WindowedRows):
             y, s, c, logr, const = cells
             lr = self.log_rate(params)[..., None]
             split = jnp.isfinite(lr)
-            rest = y * z - s * cloglog_cumulant(z + c)[0] + const
+            G0, G1, G2 = cloglog_cumulant(z + c)
             has = live & jnp.isfinite(logr)
             # the rate past the row's exposure: all of it with no exposure term, none on
             # the dominant cell, else e^{logr} (1 - e^{lr - logr})
@@ -562,10 +564,29 @@ class NoisyWindowedRows(WindowedRows):
             past = has & (~split | (gap > 0.0))
             lrem = (jnp.where(has, logr, 0.0)
                     + jnp.where(split, log1mexp(jnp.where(gap > 0.0, gap, 1.0)), 0.0))
-            cell = rest - jnp.where(past, jnp.exp(jnp.where(past, z + lrem, 0.0)), 0.0)
+            rate = jnp.where(past, jnp.exp(jnp.where(past, z + lrem, 0.0)), 0.0)
+            ell = (y * z - s * G0 + const - rate, y - s * G1 - rate, -s * G2 - rate)
         else:
-            cell = TM._windowed_row(self.error, self.window).terms(z, (cells,))[0]
-        terms = jnp.where(live, jnp.where(live, lw, 0.0) + cell, -jnp.inf)
+            ell = TM._windowed_row(self.error, self.window).derivs(cells, z)
+        return live, lw, ell
+
+    def derivs(self, params, z):
+        """`(g, g', g'')` closed form from the cells': g = logsumexp(log w + l), g' =
+        sum r l', g'' = sum r (l'' + l'^2) - g'^2, r the posterior over the cells."""
+        live, lw, (l0, l1, l2) = self._cells(params, z)
+        terms = jnp.where(live, jnp.where(live, lw, 0.0) + l0, -jnp.inf)
+        g = jax.scipy.special.logsumexp(terms, axis=-1)
+        # a cell of zero width (tied cuts) has l = -inf and l' = 0 / 0: weight 0
+        ok = live & jnp.isfinite(l0)
+        r = jnp.where(ok, jnp.exp(terms - g[..., None]), 0.0)
+        l1 = jnp.where(ok, l1, 0.0)
+        g1 = jnp.sum(r * l1, axis=-1)
+        g2 = jnp.sum(r * (jnp.where(ok, l2, 0.0) + l1 * l1), axis=-1) - g1 * g1
+        return g, g1, g2
+
+    def loglik(self, params, z):
+        live, lw, (l0, _, _) = self._cells(params, z)
+        terms = jnp.where(live, jnp.where(live, lw, 0.0) + l0, -jnp.inf)
         return jax.scipy.special.logsumexp(terms, axis=-1)
 
 

@@ -758,16 +758,19 @@ def _cover_window(data, state):
 
 # the "measured" Tmax check's floor on the probe law's variance
 PROBE_VAR = 1e-3
+# ... and the rows it measures on: an evenly spaced subsample of at most this many, the
+# error (a sum over rows) scaled up to all n (the check's cost then flat in n)
+PROBE_ROWS = 512
 
 
-def _gauss_expectation(data, fs, row, params, m, V):
+def _gauss_expectation(data, fs, row, params, m, V, centres):
     """`sum_i E g~_i(m_i + o_i)` of the windowed rows `row` under o_i ~ N(0, V_i), on the
     grid of `row`'s Tmax."""
     w = row.window
-    ext = float(jnp.max(jnp.abs(m - fs.centres) + 8.0 * jnp.sqrt(V))) + w.half
+    ext = float(jnp.max(jnp.abs(m - centres) + 8.0 * jnp.sqrt(V))) + w.half
     ntau = ladder_ntau(math.ceil(2.2 * ext * w.Tmax / (2.0 * math.pi)) + 1)
     tau, wq, _ = Reference("null", cumulant="spectrum", Tmax=w.Tmax).grid(w.Tmax, ntau)
-    law = HLaw(offset=WindowLaw(gaussian_cf(V, tau), V, tau, wq, fs.centres),
+    law = HLaw(offset=WindowLaw(gaussian_cf(V, tau), V, tau, wq, centres),
                log_kappa=0.5 * V)
     return float(jnp.sum(windowed_rows_expectation(row, params, m, law)))
 
@@ -777,7 +780,8 @@ def _fit_tmax(data, fs, m=None, V=None):
     up to `MAX_TMAX`; never lowered (a moving Tmax recompiles the kernel). The error is
     the rigorous bound over every row at the current h (`WindowedRows.tail_bound`,
     `window_check="bound"`), or (`"measured"`) the change in `sum_i E g~_i` from doubling
-    Tmax, under N(m_i, max(V_i, PROBE_VAR)) (the fit's mean and moment-matched offset;
+    Tmax, on at most PROBE_ROWS evenly spaced rows scaled up to n, under N(m_i, max(V_i,
+    PROBE_VAR)) (the fit's mean and moment-matched offset;
     default the window centres and PROBE_VAR): far tighter for rows whose spectrum
     cancels across rows and frequencies (the bound adds |psi|), but not a bound. It
     stops, with a warning, where doubling no longer shrinks the error (a roundoff floor).
@@ -794,10 +798,13 @@ def _fit_tmax(data, fs, m=None, V=None):
         n = fs.centres.shape[0]
         m = fs.centres if m is None else jnp.asarray(m)
         V = jnp.maximum(jnp.zeros(n) + (0.0 if V is None else jnp.asarray(V)), PROBE_VAR)
+        idx = jnp.asarray(np.linspace(0, n - 1, min(n, PROBE_ROWS)).round().astype(int))
+        scale = n / idx.shape[0]
+        sub = (tuple(jnp.asarray(a)[idx] for a in params), m[idx], V[idx], fs.centres[idx])
 
         def err_at(r):
-            return abs(_gauss_expectation(data, fs, double(r), params, m, V)
-                       - _gauss_expectation(data, fs, r, params, m, V))
+            return scale * abs(_gauss_expectation(data, fs, double(r), *sub)
+                               - _gauss_expectation(data, fs, r, *sub))
     else:
         def err_at(r):
             return r.tail_bound(params, fs.centres)
