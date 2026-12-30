@@ -55,6 +55,7 @@ __all__ = [
     "Bernoulli",
     "Binomial",
     "CensoredNormalRows",
+    "CensoredNormalSumRows",
     "Cloglog",
     "Compress",
     "CompressSelfNorm",
@@ -62,6 +63,7 @@ __all__ = [
     "Gaussian",
     "GroupedPH",
     "HazardRows",
+    "HazardSumRows",
     "JJEnvelope",
     "JJFixed",
     "LogNormal",
@@ -76,6 +78,7 @@ __all__ = [
     "Smoothed",
     "Smoother",
     "SoftplusRows",
+    "SoftplusSumRows",
     "Taylor",
     "TaylorFixed",
     "TwoGroupMarginal",
@@ -2442,6 +2445,72 @@ class SoftplusRows(ResponseModel):
 
 
 @dataclass(frozen=True)
+class SoftplusSumRows(ResponseModel):
+    """A row of any number of shifted logistic cumulants with signed weights,
+
+        loglik = y eta - sum_r s_r A(eta + c_r),    A = softplus,
+
+    aux = (y, (s_1, ..., s_R), (c_1, ..., c_R)), each leaf (n,). `SoftplusRows` is R = 2.
+    The noisy transformation model's rows (`noisy_transformation`) take this form: its EM
+    rows (positive s, concave in eta) and its collapsed logistic rows (s = +1 at the cuts,
+    -1 at the roots of the mixture's numerator: not concave). `weight` is the exact
+    curvature, negative where the row is convex."""
+
+    softplus_rows = True
+
+    def terms(self, eta, aux):
+        y, s, c = aux
+        loglik, grad, weight = y * eta, y + 0.0 * eta, 0.0 * eta
+        for sr, cr in zip(s, c):
+            z = eta + cr
+            p = jax.nn.sigmoid(z)
+            loglik = loglik - sr * jax.nn.softplus(z)
+            grad = grad - sr * p
+            weight = weight + sr * p * (1.0 - p)
+        return loglik, grad, weight
+
+    def softplus_terms(self, aux):
+        y, s, c = aux
+        return y, tuple(zip(s, c))
+
+
+@dataclass(frozen=True)
+class HazardSumRows(ResponseModel):
+    """`HazardRows` with any number of cloglog cumulants:
+
+        loglik = y eta - sum_r s_r G(eta + c_r) - w e^eta,
+
+    aux = (y, (s_1, ..., s_R), (c_1, ..., c_R), log_w), each leaf (n,), `log_w = -inf` for
+    no rate term. The noisy transformation model's EM rows under a Gumbel law: a weighted
+    sum of censored hazards rows at one eta, whose rate terms add into one."""
+
+    softplus_rows = True
+    spectral_cumulant = "cloglog"
+
+    def terms(self, eta, aux):
+        from .mellin import cloglog_cumulant  # circular-import guard
+
+        y, s, c, log_w = aux
+        rate = jnp.exp(eta + log_w)
+        loglik, grad, weight = y * eta - rate, y - rate, rate + 0.0 * eta
+        for sr, cr in zip(s, c):
+            G, G1, G2 = cloglog_cumulant(eta + cr)
+            has = sr != 0.0
+            G, G1, G2 = (jnp.where(has, a, 0.0) for a in (G, G1, G2))
+            loglik = loglik - sr * G
+            grad = grad - sr * G1
+            weight = weight + sr * G2
+        return loglik, grad, weight
+
+    def softplus_terms(self, aux):
+        y, s, c, _ = aux
+        return y, tuple(zip(s, c))
+
+    def exposure(self, aux):
+        return jnp.asarray(aux[3], dtype=jnp.float64)
+
+
+@dataclass(frozen=True)
 class CensoredNormalRows(ResponseModel):
     """The normal transformation model's rows, `log P(Y_i in (L_i, R_i] | eta_i)` with
     `h(Y) - eta ~ N(0, 1)`:
@@ -2485,6 +2554,28 @@ class CensoredNormalRows(ResponseModel):
         grad = jnp.where(ex, g_e, jnp.where(iv, g_i, sign * mills))
         weight = jnp.where(ex, 1.0, jnp.where(iv, w_i, w_1))
         return ll, grad, weight
+
+
+@dataclass(frozen=True)
+class CensoredNormalSumRows(ResponseModel):
+    """A weighted sum of censored normal rows at one eta (no exact rows),
+
+        loglik = sum_r w_r log P(h(Y) - eta ~ N(0, 1) in (h_L,r, h_R,r]),
+
+    aux = ((h_L,1..R), (h_R,1..R), (has_lo,1..R), (has_hi,1..R), (w_1..R)), each leaf (n,).
+    The noisy transformation model's EM rows under the normal law. Log-concave for w >= 0;
+    `weight` is the exact curvature."""
+
+    def terms(self, eta, aux):
+        lo, hi, has_lo, has_hi, w = aux
+        base = CensoredNormalRows()
+        loglik, grad, weight = 0.0 * eta, 0.0 * eta, 0.0 * eta
+        for a, b, hl, hh, wr in zip(lo, hi, has_lo, has_hi, w):
+            ll, g, cw = base.terms(eta, (a, b, jnp.zeros_like(hl), hl, hh))
+            loglik = loglik + wr * ll
+            grad = grad + wr * g
+            weight = weight + wr * cw
+        return loglik, grad, weight
 
 
 # below -_MILLS_CF_FROM, log Phi comes from the Mills ratio's continued fraction
