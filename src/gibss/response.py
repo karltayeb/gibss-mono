@@ -2466,16 +2466,17 @@ class CensoredNormalRows(ResponseModel):
         ll_e, g_e = -0.5 * r * r - 0.5 * np.log(2.0 * np.pi), r
         # one-sided: log Phi(z), z = eta - h_L (right) or h_R - eta (left)
         z = jnp.where(right, eta - h_lo, jnp.where(left, h_hi - eta, 0.0))
-        lz = log_ndtr(z)
+        lz = _log_ndtr(z)
         mills = jnp.exp(_log_phi(z) - lz)  # phi / Phi
         sign = jnp.where(right, 1.0, -1.0)
-        w_1 = mills * (z + mills)
+        # z + mills cancels in the left tail: there it is the continued fraction's rest
+        w_1 = mills * jnp.where(z < -_MILLS_CF_FROM, _mills_rest(-z), z + mills)
         # interval: a = h_L - eta < b = h_R - eta
         a = jnp.where(iv, h_lo - eta, 0.0)
         b = jnp.where(iv, h_hi - eta, 1.0)
         upper = a + b > 0.0  # take the tail the interval sits in
-        p_ = jnp.where(upper, log_ndtr(-a), log_ndtr(b))
-        q_ = jnp.where(upper, log_ndtr(-b), log_ndtr(a))
+        p_ = jnp.where(upper, _log_ndtr(-a), _log_ndtr(b))
+        q_ = jnp.where(upper, _log_ndtr(-b), _log_ndtr(a))
         lp = p_ + log1mexp(p_ - q_)  # log(Phi(b) - Phi(a))
         ra, rb = jnp.exp(_log_phi(a) - lp), jnp.exp(_log_phi(b) - lp)
         g_i = ra - rb
@@ -2484,6 +2485,35 @@ class CensoredNormalRows(ResponseModel):
         grad = jnp.where(ex, g_e, jnp.where(iv, g_i, sign * mills))
         weight = jnp.where(ex, 1.0, jnp.where(iv, w_i, w_1))
         return ll, grad, weight
+
+
+# below -_MILLS_CF_FROM, log Phi comes from the Mills ratio's continued fraction
+_MILLS_CF_FROM = 8.0
+_MILLS_CF_TERMS = 40
+
+
+def _mills_rest(x):
+    """`r(x) = 1 / (x + 2 / (x + 3 / (x + ...)))` for x >= `_MILLS_CF_FROM` (other x are
+    clamped there): the Mills ratio `phi(x) / Phi(-x) = x + r(x)` without cancellation
+    (Laplace's continued fraction, to roundoff by 40 terms at x = 8)."""
+    x = jnp.maximum(x, _MILLS_CF_FROM)
+    t = x
+    for k in range(_MILLS_CF_TERMS, 1, -1):
+        t = x + k / t
+    return 1.0 / t
+
+
+def _log_ndtr(z):
+    """`log Phi(z)`, smooth to roundoff everywhere: `jax.scipy.special.log_ndtr` above
+    `-_MILLS_CF_FROM`, and below it `log phi(z) - log(x + r(x))`, x = -z, from the
+    continued fraction (`_mills_rest`). `log_ndtr` switches to a truncated asymptotic
+    series at z = -20, where its curvature jumps by about 1e-6; a windowed row's spectrum
+    (`windowed_rows`) never decays past such a jump."""
+    z = jnp.asarray(z)
+    deep = z < -_MILLS_CF_FROM
+    x = jnp.where(deep, -z, _MILLS_CF_FROM)
+    tail = _log_phi(-x) - jnp.log(x + _mills_rest(x))
+    return jnp.where(deep, tail, log_ndtr(jnp.where(deep, -_MILLS_CF_FROM, z)))
 
 
 def _log_phi(z):
