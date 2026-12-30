@@ -1,7 +1,8 @@
 """Transformation-model SuSiE on noisy observations (`noisy_transformation`): the collapsed
 logistic row (roots of the mixture's numerator) and the EM rows against the mixture they
 stand for, the two-atom row against the two-group marginal, the EM bound against the
-collapsed one, and fits that reduce to the exact ordinal fit when the noise vanishes."""
+collapsed one, the windowed rows (any law) against the mixture and the collapsed ELBO, and
+fits that reduce to the exact ordinal fit when the noise vanishes."""
 
 import dataclasses
 
@@ -176,6 +177,66 @@ def test_em_fits_the_other_laws(error):
                                            L=1, max_iter=4)
     e = st.single_effects[0]
     assert e.alpha[0] > 0.99 and e.mu[0] > 0.5
+
+
+@pytest.mark.parametrize("error", sorted(ROWS))
+def test_windowed_row_is_the_mixture_and_its_theta_gradient(error):
+    """The windowed noisy row (logsumexp over the window's cells; the Gumbel rows with the
+    dominant cell's rate split off as the exposure term) is log sum_m w_m pi_m(eta) under
+    every law, with tied cuts and eta far into both tails, and its theta gradient is the
+    mixture's."""
+    rng = np.random.default_rng(8)
+    noisy = _noisy(rng, n=120)
+    data = NT.prep_data(rng.normal(size=(noisy.n, 2)), noisy, error)
+    theta = _theta(rng, noisy.atoms.size)
+    row = NT._noisy_rows(error, TM.DEFAULT_WINDOW, data.window)
+    for centre in (0.0, 6.0, -10.0, 14.0):
+        eta = jnp.asarray(rng.normal(centre, 2.0, noisy.n))
+        got = row.terms(eta, (data.windowed_params(error, theta),))[0]
+        np.testing.assert_allclose(got, NT.direct_loglik(data, theta, eta, error),
+                                   atol=1e-10)
+    eta = jnp.asarray(rng.normal(0.0, 2.0, noisy.n))
+    th = jnp.asarray(np.sort(rng.normal(0.0, 3.0, noisy.atoms.size - 1)))
+    g = jax.grad(lambda t: jnp.sum(row.terms(eta, (data.windowed_params(error, t),))[0]))(th)
+    g_ref = jax.grad(lambda t: jnp.sum(NT.direct_loglik(data, t, eta, error)))(th)
+    assert np.all(np.isfinite(g))
+    np.testing.assert_allclose(g, g_ref, atol=1e-9)
+
+
+def test_windowed_elbo_is_the_collapsed_elbo():
+    """At one q(b) and h, the windowed rows' ELBO under the mixture law is the root form's
+    (the same exact evidence by two routes)."""
+    rng = np.random.default_rng(9)
+    X, yhat, se = _fit_data(rng, n=150)
+    col = NT.fit_noisy_transformation_susie(X, yhat, se, method="collapsed", L=2,
+                                            max_iter=3)
+    data = NT.prep_data(X, NT.NoisyResponse.build(yhat, se), "logistic")
+    fs = col.family_state
+    win = NT.initialize_state(data, "logistic", method="windowed", L=2,
+                              family_state_kwargs={"estimate_h": False})
+    wfs = NT._with(dataclasses.replace(win.family_state, theta=fs.theta), data, fs.theta)
+    st = dataclasses.replace(col, family_state=wfs)
+    st = TM._cover_window(data, st)
+    np.testing.assert_allclose(NT.compute_elbo(data, st), NT.compute_elbo(data, col),
+                               atol=1e-7)
+
+
+@pytest.mark.parametrize("error", ["gumbel_max", "gumbel_min", "normal"])
+def test_windowed_fits_the_other_laws(error):
+    """The windowed collapsed fit under a Gumbel law and the normal law: the signal comes
+    out with its sign, the exact ELBO ascending."""
+    rng = np.random.default_rng(6)
+    n, p = 250, 4
+    X = rng.normal(size=(n, p))
+    eps = {"normal": rng.normal(size=n), "gumbel_max": rng.gumbel(size=n),
+           "gumbel_min": -rng.gumbel(size=n)}[error]
+    y = 1.2 * X[:, 0] + eps
+    se = np.full(n, 0.6)
+    st = NT.fit_noisy_transformation_susie(X, y + se * rng.normal(size=n), se, error=error,
+                                           method="windowed", L=1, max_iter=4)
+    e = st.single_effects[0]
+    assert e.alpha[0] > 0.99 and e.mu[0] > 0.5
+    assert np.all(np.diff(st.family_state.elbo_history) > -1e-6)
 
 
 def test_refusals():

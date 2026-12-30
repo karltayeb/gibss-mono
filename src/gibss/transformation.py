@@ -141,6 +141,8 @@ __all__ = [
     "predict_h",
     "prep_data",
     "update_h_step",
+    "windowed_params",
+    "windowed_rows_expectation",
 ]
 
 ERRORS = ("logistic", "gumbel_min", "gumbel_max", "normal")
@@ -465,6 +467,24 @@ def windowed_params(error, h_lo, h_hi, exact, has_lo, has_hi):
     return (y, s, c, log_w, const)
 
 
+def windowed_rows_expectation(row, params, m, law):
+    """`E g~_i(m_i + o_i)` (n,) of the windowed rows `row` at `params` under the `HLaw`
+    with a `WindowLaw` offset: the curvature samples against the law's CF (none at the
+    point law), the exposure term by the offset's log-MGF. Differentiable in the params."""
+    lw = law.offset
+    val = row.derivs(params, m)[0]
+    if lw.phi is not None:
+        c = row.build(params, lw.centre)[1]
+        win = row.window
+        wts = expectation_weights(lw.phi, lw.V, m, lw.tau, lw.wq, lw.centre - win.half,
+                                  win.step, win.size)
+        val = windowed_expectation(val, c, wts)
+    lr = row.log_rate(params)
+    if lr is not None:
+        val = val - jnp.exp(m + lr + law.log_kappa)
+    return val
+
+
 def _windowed_row(error, window):
     if error == "normal":
         return NormalWindowedRows(window)
@@ -482,19 +502,8 @@ def expected_rows(error, h_lo, h_hi, m, law, exact, has_lo, has_hi, row=None):
     `WindowLaw`, the windowed rows `row` (`windowed_rows`) of any law, through their
     windowed curvature, and their exposure term by the offset's MGF."""
     if isinstance(law.offset, WindowLaw):
-        params = windowed_params(error, h_lo, h_hi, exact, has_lo, has_hi)
-        lw = law.offset
-        val = row.derivs(params, m)[0]
-        if lw.phi is not None:
-            c = row.build(params, lw.centre)[1]
-            win = row.window
-            wts = expectation_weights(lw.phi, lw.V, m, lw.tau, lw.wq, lw.centre - win.half,
-                                      win.step, win.size)
-            val = windowed_expectation(val, c, wts)
-        lr = row.log_rate(params)
-        if lr is not None:
-            val = val - jnp.exp(m + lr + law.log_kappa)
-        return val
+        return windowed_rows_expectation(
+            row, windowed_params(error, h_lo, h_hi, exact, has_lo, has_hi), m, law)
     if error == "normal":
         o = law.offset.sd * law.offset.nodes  # (k, n) or (k, 1)
         ll, _, _ = CensoredNormalRows().terms(
@@ -553,6 +562,13 @@ class TransformationData(LinearData):
     # (`glm._response_aux`); set per update from the family state
     response_rows: Any = None
 
+    def windowed_params(self, error, theta):
+        """The windowed rows' params at coefficients theta (`windowed_params`); a data
+        type with other rows (the noisy response) overrides it."""
+        d = self.design
+        return windowed_params(error, *d.ends(jnp.asarray(theta)), d.exact, d.has_lo,
+                               d.has_hi)
+
 
 def prep_data(X, response, error, transformation, center=None):
     """Package (X, censored response) for the engine. Gumbel-min fits on -X."""
@@ -588,10 +604,12 @@ class TransformationFamilyState(glm.GLMFamilyState):
     # the windowed route: each row's window centre (n,) (the window itself is on the rows,
     # `response.base.window`), a counter bumped whenever the window moves (the ELBO is then
     # rebased, `check_convergence_step`), and the truncation tolerance for Tmax, in nats
-    # over all rows (`_fit_tmax`; a bound, well under `elbo_tolerance`)
+    # over all rows (`_fit_tmax`, well under `elbo_tolerance`), checked against the
+    # rigorous bound ("bound") or the measured change from doubling Tmax ("measured")
     centres: Any = None
     window_epoch: int = 0
     window_tol: float = 1e-6
+    window_check: str = "bound"
     offset_law: str = "mixture"
     theta: Any = None
     transformation: Any = None  # monotone_spline.Transformation, for predict_h
@@ -664,7 +682,7 @@ def _with_h(fs, data, theta):
     theta = jnp.asarray(theta)
     rows = kernel_rows(fs.error, *d.ends(theta), d.exact, d.has_lo, d.has_hi)
     if fs.route == "windowed":
-        params = windowed_params(fs.error, *d.ends(theta), d.exact, d.has_lo, d.has_hi)
+        params = data.windowed_params(fs.error, theta)
         return replace(fs, theta=theta, rows=fs.response.base.build(params, fs.centres))
     if fs.route in ("spectral", "vi"):
         return replace(fs, theta=theta, rows=rows[0])
@@ -735,32 +753,66 @@ def _cover_window(data, state):
     return replace(state, family_state=_with_window(fs, data, window, centres))
 
 
-def _fit_tmax(data, fs):
-    """Double the windowed rows' Tmax until their truncation bound (`WindowedRows.
-    tail_bound`, over every row at the current h) is below `window_tol`, up to
-    `MAX_TMAX`; never lowered (a moving Tmax recompiles the kernel). It stops, with a
-    warning, where doubling no longer shrinks the bound (a roundoff floor). A no-op off
-    the windowed route."""
+# the "measured" Tmax check's floor on the probe law's variance
+PROBE_VAR = 1e-3
+
+
+def _gauss_expectation(data, fs, row, params, m, V):
+    """`sum_i E g~_i(m_i + o_i)` of the windowed rows `row` under o_i ~ N(0, V_i), on the
+    grid of `row`'s Tmax."""
+    w = row.window
+    ext = float(jnp.max(jnp.abs(m - fs.centres) + 8.0 * jnp.sqrt(V))) + w.half
+    ntau = ladder_ntau(math.ceil(2.2 * ext * w.Tmax / (2.0 * math.pi)) + 1)
+    tau, wq, _ = Reference("null", cumulant="spectrum", Tmax=w.Tmax).grid(w.Tmax, ntau)
+    law = HLaw(offset=WindowLaw(gaussian_cf(V, tau), V, tau, wq, fs.centres),
+               log_kappa=0.5 * V)
+    return float(jnp.sum(windowed_rows_expectation(row, params, m, law)))
+
+
+def _fit_tmax(data, fs, m=None, V=None):
+    """Double the windowed rows' Tmax until their truncation error is below `window_tol`,
+    up to `MAX_TMAX`; never lowered (a moving Tmax recompiles the kernel). The error is
+    the rigorous bound over every row at the current h (`WindowedRows.tail_bound`,
+    `window_check="bound"`), or (`"measured"`) the change in `sum_i E g~_i` from doubling
+    Tmax, under N(m_i, max(V_i, PROBE_VAR)) (the fit's mean and moment-matched offset;
+    default the window centres and PROBE_VAR): far tighter for rows whose spectrum
+    cancels across rows and frequencies (the bound adds |psi|), but not a bound. It
+    stops, with a warning, where doubling no longer shrinks the error (a roundoff floor).
+    A no-op off the windowed route."""
     if fs.route != "windowed":
         return fs
-    d = data.design
-    params = windowed_params(fs.error, *d.ends(jnp.asarray(fs.theta)), d.exact, d.has_lo,
-                             d.has_hi)
+    params = data.windowed_params(fs.error, fs.theta)
     row = fs.response.base
+
+    def double(r):
+        return replace(r, window=r.window.with_(Tmax=2.0 * r.window.Tmax))
+
+    if fs.window_check == "measured":
+        n = fs.centres.shape[0]
+        m = fs.centres if m is None else jnp.asarray(m)
+        V = jnp.maximum(jnp.zeros(n) + (0.0 if V is None else jnp.asarray(V)), PROBE_VAR)
+
+        def err_at(r):
+            return abs(_gauss_expectation(data, fs, double(r), params, m, V)
+                       - _gauss_expectation(data, fs, r, params, m, V))
+    else:
+        def err_at(r):
+            return r.tail_bound(params, fs.centres)
+
     T = row.window.Tmax
-    bound = row.tail_bound(params, fs.centres)
-    while T < MAX_TMAX and bound > fs.window_tol:
-        nxt = replace(row, window=row.window.with_(Tmax=2.0 * T))
-        b2 = nxt.tail_bound(params, fs.centres)
-        if b2 > 0.25 * bound:
+    err = err_at(row)
+    while T < MAX_TMAX and err > fs.window_tol:
+        nxt = double(row)
+        e2 = err_at(nxt)
+        if e2 > 0.25 * err:
             # no decay past T: a roundoff floor in the rows' curvature, which a longer
             # grid cannot remove (a smooth row's spectrum falls exponentially)
             warnings.warn(
-                f"windowed rows: the truncation bound stalls at {bound:.1e} (> window_tol "
+                f"windowed rows: the truncation error stalls at {err:.1e} (> window_tol "
                 f"{fs.window_tol:.0e}) past Tmax = {T:g}; the rows' curvature is not smooth "
                 "to roundoff", stacklevel=2)
             break
-        row, T, bound = nxt, 2.0 * T, b2
+        row, T, err = nxt, 2.0 * T, e2
     if T == fs.response.base.window.Tmax:
         return fs
     return _with_window(fs, data, row.window)
@@ -831,6 +883,21 @@ def _exact_law(fs):
     return fs.offset_law == "mixture" and fs.route != "vi"
 
 
+def rebased_history(data, prev_state, state, elbo_fn, rebuild=None):
+    """`state`'s family state with the last ELBO rescored under the current window when
+    the window moved this sweep (`window_epoch`), so the stop compares two values of one
+    objective. `rebuild(fs, data, theta)` rebuilds the rows (default `_with_h`)."""
+    fs = state.family_state
+    pfs = prev_state.family_state
+    if not fs.elbo_history or fs.window_epoch == pfs.window_epoch:
+        return fs
+    rebuild = _with_h if rebuild is None else rebuild
+    pfs = rebuild(replace(pfs, response=fs.response, centres=fs.centres,
+                          window_epoch=fs.window_epoch, law_memo={}), data, pfs.theta)
+    rebased = elbo_fn(data, replace(prev_state, family_state=pfs))
+    return replace(fs, elbo_history=list(fs.elbo_history[:-1]) + [rebased])
+
+
 def check_convergence_step(data, prev_state, state):
     """The exact model (mixture law): stop when a sweep moves the ELBO (`compute_elbo`,
     which shares the h-step's law) by less than `elbo_tolerance`. The approximate laws
@@ -840,16 +907,8 @@ def check_convergence_step(data, prev_state, state):
     by less than `h_tolerance`. `track_elbo` records the exact ELBO under those laws too
     (a diagnostic; it builds the mixture law every sweep)."""
     fs = state.family_state
-    pfs = prev_state.family_state
-    if ((_exact_law(fs) or fs.track_elbo) and fs.elbo_history
-            and fs.window_epoch != pfs.window_epoch):
-        # the window moved this sweep: the last ELBO, rescored under the new window, so
-        # the comparison is between two values of one objective
-        pfs = _with_h(replace(pfs, response=fs.response, centres=fs.centres,
-                              window_epoch=fs.window_epoch, law_memo={}), data, pfs.theta)
-        rebased = compute_elbo(data, replace(prev_state, family_state=pfs))
-        fs = replace(fs, elbo_history=list(fs.elbo_history[:-1]) + [rebased])
     if _exact_law(fs) or fs.track_elbo:
+        fs = rebased_history(data, prev_state, state, compute_elbo)
         fs = replace(fs, elbo_history=list(fs.elbo_history) + [compute_elbo(
             data, replace(state, family_state=fs))])
         state = replace(state, family_state=fs)

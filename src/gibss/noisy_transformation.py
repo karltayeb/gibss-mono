@@ -37,6 +37,17 @@ Two fits of the same model:
     L-BFGS-B, the roots differentiated implicitly (their derivative is a weighted average
     of the poles' moves).
 
+  * method="windowed": z summed out, any law. Row i is `g_i(eta) = log sum_m w_im
+    pi_m(eta)` itself (a logsumexp over its window's cells), put on the CF kernel by its
+    windowed curvature (`windowed_rows`): no roots, no factorization, the exact evidence
+    under every offset law. A Gumbel row's exponential tail (the window's top cell's
+    rate, when the window stops short of the last atom) is split off as the kernel's
+    exposure term without cancellation: each cell carries only its rate past the row's
+    smallest. The h-step maximizes the exact expected log-likelihood by L-BFGS-B, its
+    gradient by autodiff in row chunks (the collapsed row is not concave in h; EM's
+    curvature `sum_m r_m d^2 log pi_m`, negative semidefinite, was tried as a Newton
+    curvature and converged only linearly, as EM does, once se is not small).
+
 Both fits share the effects (the spectral CF kernel, or the Gaussian-VI kernel for the
 normal law), the covariate blocks and the offset laws with `transformation`. Under the
 mixture law each step of a sweep (effects, blocks, h, r) is a coordinate ascent on that
@@ -73,14 +84,22 @@ from .engine import (
     to_numpy_state_step,
 )
 from .linear import _empty_effect
-from .monotone_spline import StepDesign, StepTransformation, elementwise_terms, maximize_h
+from .mellin import cloglog_cumulant
+from .monotone_spline import (
+    StepDesign,
+    StepTransformation,
+    elementwise_terms,
+    maximize_h,
+)
 from .response import (
     GH,
     CensoredNormalSumRows,
     HazardSumRows,
     Smoothed,
     SoftplusSumRows,
+    log1mexp,
 )
+from .windowed_rows import WindowedRows
 
 __all__ = [
     "METHODS",
@@ -96,7 +115,14 @@ __all__ = [
     "prep_data",
 ]
 
-METHODS = ("em", "collapsed")
+METHODS = ("em", "collapsed", "windowed")
+
+# the windowed h-step: rows per autodiff chunk
+H_CHUNK = 512
+# the windowed rows' Tmax tolerance (nats over all rows), on the measured truncation
+# error (`transformation._fit_tmax`): a Gumbel row's cell handovers are sharp in eta, its
+# spectrum reaches t ~ 50, and the rigorous bound (which adds |psi|) is ~400x the error
+WINDOW_TOL = 1e-4
 
 # atoms within this many se of yhat are kept: the dropped ones are below e^{-24.5}
 REACH = 7.0
@@ -201,6 +227,11 @@ class NoisyData(TM.TransformationData):
     def fixed(self):
         """The arrays the rows are built from, as a pytree (`_Fixed`) for jitted code."""
         return _Fixed(self.design, jnp.asarray(self.noisy.logw), self.collapsed)
+
+    def windowed_params(self, error, theta):
+        """The windowed noisy rows' params at theta (`NoisyWindowedRows`)."""
+        return noisy_params(error, *_ends(self, theta), jnp.asarray(self.noisy.logw),
+                            *_masks(self))
 
 
 class _Fixed(NamedTuple):
@@ -458,6 +489,168 @@ def _collapsed_value(fx, theta, m, law):
 _collapsed_value_and_grad = jax.jit(jax.value_and_grad(_collapsed_value, 1))
 
 
+# ---------------------------------------------------------------- the windowed rows
+
+
+def noisy_params(error, h_lo, h_hi, logw, has_lo, has_hi):
+    """The windowed noisy rows' params (`NoisyWindowedRows`), each leaf (n,): the window's
+    log weights (M), then each slot's cell params in the kernel's frame
+    (`transformation.windowed_params` of the cell's interval, M times)."""
+    zero = jnp.zeros_like(h_lo)
+    cells = TM.windowed_params(error, h_lo, h_hi, zero, has_lo, has_hi)  # leaves (n, M)
+    M = logw.shape[1]
+    return _cols(logw) + tuple(leaf[:, m] for m in range(M) for leaf in cells)
+
+
+@dataclass(frozen=True)
+class NoisyWindowedRows(WindowedRows):
+    """The collapsed noisy row `log sum_m w_m pi_m(eta)` over a window of M cells under
+    `error`, as windowed rows (`windowed_rows`). params = `noisy_params`. Under the Gumbel
+    laws the row's exposure term is its smallest live cell rate (the cell that dominates
+    as eta grows), and each cell keeps only its rate past it, `e^{eta + log w_m} (1 -
+    e^{lr - log w_m})`, so the windowed remainder never carries the e^eta growth; no
+    exposure term when a live cell has no rate (the window holds the open top cell)."""
+
+    error: str = "logistic"
+    M: int = 1
+
+    def _split(self, params):
+        """(log w, cell params): each (..., M), the cells on a trailing axis, so a cell's
+        terms trace once whatever M."""
+        M = self.M
+        lw, rest = params[:M], params[M:]
+        P = len(rest) // M
+        stack = lambda leaves: jnp.stack(jnp.broadcast_arrays(*leaves), axis=-1)  # noqa: E731
+        return stack(lw), tuple(stack(rest[k::P]) for k in range(P))
+
+    def _gumbel(self):
+        return self.error in ("gumbel_min", "gumbel_max")
+
+    def log_rate(self, params):
+        if not self._gumbel():
+            return None
+        lw, cells = self._split(params)
+        live = jnp.isfinite(lw)
+        logr = cells[3]
+        lr = jnp.min(jnp.where(live, logr, jnp.inf), axis=-1)
+        norate = jnp.any(live & ~jnp.isfinite(logr), axis=-1)
+        return jnp.where(norate, -jnp.inf, lr)
+
+    def loglik(self, params, z):
+        lw, cells = self._split(params)
+        z = jnp.asarray(z)[..., None]
+        live = jnp.isfinite(lw)
+        if self._gumbel():
+            y, s, c, logr, const = cells
+            lr = self.log_rate(params)[..., None]
+            split = jnp.isfinite(lr)
+            rest = y * z - s * cloglog_cumulant(z + c)[0] + const
+            has = live & jnp.isfinite(logr)
+            # the rate past the row's exposure: all of it with no exposure term, none on
+            # the dominant cell, else e^{logr} (1 - e^{lr - logr})
+            gap = jnp.where(has & split, logr - lr, 1.0)
+            past = has & (~split | (gap > 0.0))
+            lrem = (jnp.where(has, logr, 0.0)
+                    + jnp.where(split, log1mexp(jnp.where(gap > 0.0, gap, 1.0)), 0.0))
+            cell = rest - jnp.where(past, jnp.exp(jnp.where(past, z + lrem, 0.0)), 0.0)
+        else:
+            cell = TM._windowed_row(self.error, self.window).terms(z, (cells,))[0]
+        terms = jnp.where(live, jnp.where(live, lw, 0.0) + cell, -jnp.inf)
+        return jax.scipy.special.logsumexp(terms, axis=-1)
+
+
+def _noisy_rows(error, window, M):
+    return NoisyWindowedRows(window, error=error, M=M)
+
+
+def _cell_logpi(error, h_lo, h_hi, has_lo, has_hi, eta):
+    """log pi_m(eta_i) (n, M), each cell whole (the Gumbel rates included)."""
+    zero = jnp.zeros_like(h_lo)
+    params = TM.windowed_params(error, h_lo, h_hi, zero, has_lo, has_hi)
+    base = TM._windowed_row(error, TM.DEFAULT_WINDOW)
+    return base.terms(eta[:, None] + zero, (params,))[0]
+
+
+def _pad_rows(a, k):
+    return a if k == 0 else jnp.concatenate([a, jnp.repeat(a[-1:], k, axis=0)], axis=0)
+
+
+def _law_rows(law, idx):
+    """The `HLaw` (with a `WindowLaw` offset) at the rows `idx`."""
+    lw = law.offset
+    take = (lambda a: a) if lw.phi is None else (lambda a: a[idx])
+    off = TM.WindowLaw(take(lw.phi) if lw.phi is not None else None,
+                       lw.V[idx] if lw.V is not None else None, lw.tau, lw.wq,
+                       lw.centre[idx])
+    return TM.HLaw(offset=off, log_kappa=jnp.asarray(law.log_kappa)[idx])
+
+
+@partial(jax.jit, static_argnames=("row", "error"))
+def _chunk_value_grad(row, error, h_lo, h_hi, logw, has_lo, has_hi, m, law):
+    """Per row `E g~_i` (n,) and the gradient of their sum in (h_lo, h_hi) (n, M)."""
+
+    def total(a, b):
+        v = TM.windowed_rows_expectation(row, noisy_params(error, a, b, logw, has_lo, has_hi),
+                                         m, law)
+        return jnp.sum(v), v
+
+    (_, v), (ga, gb) = jax.value_and_grad(total, argnums=(0, 1), has_aux=True)(h_lo, h_hi)
+    return v, ga, gb
+
+
+def windowed_value(data, fs, theta, m, law):
+    """Per row `E log p(yhat_i | eta_i)` (n,) exactly under `law` (a `WindowLaw` HLaw),
+    the windowed rows at theta."""
+    return TM.windowed_rows_expectation(fs.response.base,
+                                        data.windowed_params(fs.error, theta), m, law)
+
+
+def _windowed_value_grad(data, fs, theta, m, law):
+    """`sum_i E log p(yhat_i | eta_i)` exactly under `law` and its gradient in theta: by
+    autodiff in row chunks of `H_CHUNK` (the tape of one chunk at a time)."""
+    n = data.noisy.n
+    has_lo, has_hi = _masks(data)
+    logw = jnp.asarray(data.noisy.logw)
+    row = fs.response.base
+    theta = jnp.asarray(theta)
+    (h_lo, h_hi), back = jax.vjp(lambda th: _ends(data, th), theta)
+    total, gls, ghs = 0.0, [], []
+    for start in range(0, n, H_CHUNK):
+        idx = jnp.arange(start, min(start + H_CHUNK, n))
+        keep = idx.shape[0]
+        pidx = _pad_rows(idx, H_CHUNK - keep if n > H_CHUNK else 0)
+        v, ga, gb = _chunk_value_grad(row, fs.error, h_lo[pidx], h_hi[pidx], logw[pidx],
+                                      has_lo[pidx], has_hi[pidx], m[pidx],
+                                      _law_rows(law, pidx))
+        total += float(jnp.sum(v[:keep]))
+        gls.append(ga[:keep])
+        ghs.append(gb[:keep])
+    (g,) = back((jnp.concatenate(gls, axis=0), jnp.concatenate(ghs, axis=0)))
+    return total, np.asarray(g, dtype=float)
+
+
+def _windowed_h_step(data, fs, m, law, floor=1e-8):
+    """theta maximizing `sum_i E log p(yhat_i | eta_i)` (exact under `law`; the collapsed
+    row is not concave in h) by L-BFGS-B on (theta_0, increments >= floor) from the
+    current theta, the gradient exact (`_windowed_value_grad`); kept only if it rises."""
+    m = jnp.asarray(m)
+    th0 = np.asarray(fs.theta, dtype=float)
+    K = th0.size
+    gam0 = np.concatenate([[th0[0]], np.maximum(np.diff(th0), floor)])
+
+    def f(gam):
+        v, g = _windowed_value_grad(data, fs, np.cumsum(gam), m, law)
+        return -v, -np.cumsum(g[::-1])[::-1]
+
+    v0, _ = f(gam0)
+    res = minimize(f, gam0, jac=True, method="L-BFGS-B",
+                   bounds=[(None, None)] + [(floor, None)] * (K - 1),
+                   options={"maxiter": fs.h_maxiter, "ftol": 1e-12, "gtol": 1e-6})
+    if not np.isfinite(res.fun) or res.fun > v0:
+        return th0, int(res.nit)
+    return np.cumsum(res.x), int(res.nit)
+
+
 # ---------------------------------------------------------------- family state
 
 
@@ -475,9 +668,13 @@ class NoisyFamilyState(TM.TransformationFamilyState):
     h_maxiter: int = 200
 
 
-def _response_for(error, offset_law):
-    """(response, kernel, route): the sum rows on the spectral CF kernel (logistic,
-    Gumbel), or on the Gaussian-VI kernel by GH (normal)."""
+def _response_for(error, offset_law, method="em", window=None, M=1):
+    """(response, kernel, route): the windowed noisy rows on the CF kernel (windowed, any
+    law); the sum rows on the spectral CF kernel (logistic, Gumbel), or on the
+    Gaussian-VI kernel by GH (normal)."""
+    if method == "windowed":
+        return (Smoothed(_noisy_rows(error, window, M), CharFnSpectral(offset_law=offset_law)),
+                None, "windowed")
     if error == "normal":
         if offset_law == "mixture":
             raise ValueError(
@@ -494,6 +691,8 @@ def _response_for(error, offset_law):
 def _with(fs, data, theta, r=None):
     """`fs` at theta (and q(z) r for EM), the kernel rows rebuilt."""
     theta = jnp.asarray(theta)
+    if fs.method == "windowed":
+        return TM._with_h(fs, data, theta)
     if fs.method == "collapsed":
         rows, _ = collapsed_rows(data, theta)
         return replace(fs, theta=theta, rows=rows)
@@ -561,11 +760,18 @@ def _collapsed_h_step(data, fs, m, law, floor=1e-8):
 
 def update_h_step(data, state):
     """The h-step under the fit's offset law (EM: then q(z)), the rows rebuilt."""
+    if state.family_state.method == "windowed":
+        state = TM._cover_window(data, state)
     fs = state.family_state
     if not fs.estimate_h:
         return state
     m = TM._z(state)
     law = TM.h_law(data, state)
+    if fs.method == "windowed":
+        theta, it = _windowed_h_step(data, fs, m, law)
+        fs = TM._fit_tmax(data, _with(fs, data, theta), m, glm._offset_var(state, True))
+        fs = replace(fs, h_iterations=list(fs.h_iterations) + [it])
+        return replace(state, family_state=fs)
     if fs.method == "collapsed":
         theta, it = _collapsed_h_step(data, fs, m, law)
         fs = _with(fs, data, theta)
@@ -585,9 +791,11 @@ def expected_loglik(data, state, law_kind="mixture"):
     exact mixture law by default; the normal law integrates by GH, its GO law): the
     collapsed row exactly, or EM's sum_m r_im (log w_im + E log pi_m) + H(r_i)."""
     fs = state.family_state
-    kind = law_kind if fs.error != "normal" else None
+    kind = law_kind if (fs.error != "normal" or fs.method == "windowed") else None
     law = TM.h_law(data, state, kind)
     m = TM._z(state)
+    if fs.method == "windowed":
+        return windowed_value(data, fs, fs.theta, m, law)
     if fs.method == "collapsed":
         (y, s, c), const = collapsed_rows(data, fs.theta)
         return _expect_sum(law, y, s, c, m) + const
@@ -619,9 +827,11 @@ def check_convergence_step(data, prev_state, state):
     approximate laws: the effects (full SKL) move by less than `skl_tolerance`, theta by
     less than `h_tolerance` and (EM) r by less than `r_tolerance`."""
     fs = state.family_state
-    exact = fs.offset_law == "mixture" and fs.error != "normal"
+    exact = fs.offset_law == "mixture" and (fs.error != "normal" or fs.method == "windowed")
     if exact or fs.track_elbo:
-        fs = replace(fs, elbo_history=list(fs.elbo_history) + [compute_elbo(data, state)])
+        fs = TM.rebased_history(data, prev_state, state, compute_elbo, rebuild=_with)
+        fs = replace(fs, elbo_history=list(fs.elbo_history) + [compute_elbo(
+            data, replace(state, family_state=fs))])
         state = replace(state, family_state=fs)
     if exact:
         hist = fs.elbo_history
@@ -631,7 +841,7 @@ def check_convergence_step(data, prev_state, state):
     skl = float(compute_total_skl(state, prev_state) + covariate_blocks_skl(state, prev_state))
     pf = prev_state.family_state
     dh = float(np.max(np.abs(np.asarray(fs.theta) - np.asarray(pf.theta))))
-    dr = 0.0 if fs.method == "collapsed" else float(
+    dr = 0.0 if fs.method != "em" else float(
         np.max(np.abs(np.asarray(fs.r) - np.asarray(pf.r))))
     state = replace(state, family_state=replace(fs, skl_history=list(fs.skl_history) + [skl]))
     if skl < fs.skl_tolerance and dh < fs.h_tolerance and dr < fs.r_tolerance:
@@ -681,12 +891,14 @@ def initialize_state(data, error, method="em", L=1, offset_law="mixture",
     at eta = 0 from the ECDF start, then (collapsed) the collapsed h-step from there."""
     if method not in METHODS:
         raise ValueError(f"method must be one of {METHODS}; got {method!r}")
-    if method == "collapsed" and error != "logistic":
+    if method == "collapsed" and error != "logistic":  # (method="windowed" takes any law)
         raise ValueError(
             "method='collapsed' needs the logistic law (its row factors into softplus "
             "terms); the other laws take method='em'")
     p, n = data.X.shape[1], data.X.shape[0]
-    response, kernel, route = _response_for(error, offset_law)
+    fsk = {} if family_state_kwargs is None else dict(family_state_kwargs)
+    window = fsk.pop("window", TM.DEFAULT_WINDOW) if method == "windowed" else None
+    response, kernel, route = _response_for(error, offset_law, method, window, data.window)
     kw = {
         "response": response,
         "error": error,
@@ -698,7 +910,9 @@ def initialize_state(data, error, method="em", L=1, offset_law="mixture",
         "intercept_value": 0.0,
         "intercept_var": 0.0,
         **({} if kernel is None else {"kernel": kernel, "prior_variance_method": "profile"}),
-        **({} if family_state_kwargs is None else dict(family_state_kwargs)),
+        **({"centres": jnp.zeros(n), "window_check": "measured",
+            "window_tol": WINDOW_TOL} if method == "windowed" else {}),
+        **fsk,
     }
     if error == "gumbel_min":  # eta~ = -eta: the blocks fit on -Z, as the effects on -X
         kw["covariate_blocks"] = tuple(replace(b, Z=-jnp.asarray(b.Z, dtype=jnp.float64))
@@ -721,6 +935,14 @@ def initialize_state(data, error, method="em", L=1, offset_law="mixture",
     fs = replace(fs, theta=em.theta, r=em.r)
     if method == "collapsed" and fs.estimate_h:
         fs = replace(fs, theta=jnp.asarray(_collapsed_h_step(data, fs, zero, null)[0]))
+    if method == "windowed":
+        fs = TM._fit_tmax(data, _with(replace(fs, r=None), data, fs.theta))
+        if fs.estimate_h:
+            point = TM.HLaw(offset=TM.WindowLaw(None, None, None, None, fs.centres),
+                            log_kappa=zero)
+            fs = TM._fit_tmax(data, _with(fs, data, _windowed_h_step(data, fs, zero,
+                                                                     point)[0]))
+        fs = replace(fs, window_epoch=0)
     fs = _with(fs, data, fs.theta, fs.r)
     return GIBSSState(
         single_effects=[_empty_effect(p, prior_variance) for _ in range(L)],
@@ -752,8 +974,9 @@ def fit_noisy_transformation_susie(
     """One-call transformation-model SuSiE on noisy observations yhat = y + N(0, se^2):
     P(y <= u | x) = F(h(u) - x b) with y on a grid of atoms and h a step function on it.
 
-    `method="collapsed"` (the atom summed out: exact evidence; `error="logistic"` only,
-    proportional odds on the noisy response, and its default) or `"em"` (mean-field over
+    `method="windowed"` (the atom summed out, exact evidence under any `error`, by the
+    rows' windowed curvature), `"collapsed"` (the same model by its roots;
+    `error="logistic"` only, and its default) or `"em"` (mean-field over
     the latent atom: any `error` of `transformation.fit_transformation_susie`, the default
     for the others). EM's Bayes factors and posterior spreads are biased once se is not
     small next to the error scale (see `notes/noisy transformation em vs collapsed.md`). `atoms` sets the grid
@@ -769,7 +992,7 @@ def fit_noisy_transformation_susie(
     if method is None:
         method = "collapsed" if error == "logistic" else "em"
     if offset_law is None:
-        offset_law = "gaussian" if error == "normal" else "mixture"
+        offset_law = "gaussian" if (error == "normal" and method != "windowed") else "mixture"
     if offset_law not in ("point", "gaussian", "mixture"):
         raise ValueError(f"offset_law must be point, gaussian or mixture; got {offset_law!r}")
     noisy = NoisyResponse.build(yhat, se, atoms=atoms, n_atoms=n_atoms, reach=reach,
