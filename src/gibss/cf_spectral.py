@@ -34,6 +34,24 @@ and 1, so the t = 0 limit and the affine term are the same. A row may also carry
 `- w e^eta` (a survival exposure, the y = 0 cloglog row), integrated in closed form by the
 offset's log-MGF next to the Fourier sum (`Exposure`).
 
+Rows with their own spectrum
+----------------------------
+The identity needs only the Fourier transform of the row's curved part, not a closed form:
+a row `y eta - g_i(eta) - w_i e^eta` whose `g_i` has tail slopes 0 (left) and `s_i`
+(right) and an integrable `g_i''` reads `psi -> ghat_i(t) = INT g_i''(x) e^{-itx} dx`, its
+own spectrum. The shifted components are the special case `ghat_i = psi(t) sum_r s_r
+e^{itc_r}`, which is why the kernel already folds a per-row multiplier into the row
+weights before the sums over rows: a spectrum row hands the kernel that multiplier itself
+(cumulant "spectrum", `psi = 1`), and the collapse over rows, the Newton loop and the grid
+ladder run unchanged. The row's class supplies `spectral_rows(y, tau) -> (ghat, s, mu)`
+on the kernel's grid, with the moments `s_i = ghat_i(0)` and `mu_i = -INT x g_i''` (the
+t = 0 limit's `sum_r s_r c_r`), and `spectral_derivs(y, z)`, `spectral_scale(y)` and
+`spectral_extent(y, offset)`. The point values `g_i, g_i', g_i''` stand in for the
+cumulant's closed form at rest (`row_terms`, `spectral_null_loglik`); the plug-in and
+Gaussian references, whose closed forms are per component, are not offered. The row's
+class sets the frequency cutoff (`spectral_Tmax`), since the spectrum's decay is its own
+(the analytic strip of `g_i`).
+
 The SER update of effect j on a column with design value `u_ij` takes P = `o'_i + u_ij
 b`: the other effects' offset (CF `phi_i`, mean carried in `eta_i`) plus the effect,
 `phi_P = phi_i h_ij`, `h_ij(t) = exp(i t u_ij m_j - t^2 u_ij^2 s_j^2 / 2)`.
@@ -180,8 +198,14 @@ __all__ = [
 # - sum_r s_r A(eta + c_r)` with A = softplus ("logistic") or the complementary log-log
 # cumulant G(z) = z - log(1 - exp(-e^z)) ("cloglog", `mellin`). Both have tail slopes 0 and 1
 # and a kernel psi with psi(0) = 1 and no linear term at 0, so the identity's t = 0 limit
-# and affine term are the same for both; the cloglog kernel is complex.
-CUMULANTS = ("logistic", "cloglog")
+# and affine term are the same for both; the cloglog kernel is complex. "spectrum": the row
+# supplies its own spectrum (module docstring), the kernel is psi = 1.
+CUMULANTS = ("logistic", "cloglog", "spectrum")
+
+
+def _is_spectrum(base) -> bool:
+    """Does `base` supply its own row spectra (cumulant "spectrum", module docstring)?"""
+    return cumulant_of(base) == "spectrum"
 
 
 def cumulant_of(base) -> str:
@@ -201,6 +225,8 @@ class Reference:
     kind: str = "null"
     order: int = 8
     cumulant: str = "logistic"
+    # the frequency cutoff of spectrum rows (their class's `spectral_Tmax`); unused otherwise
+    Tmax: float = 0.0
 
     def __post_init__(self):
         if self.kind not in ("null", "plugin", "gaussian"):
@@ -216,6 +242,13 @@ class Reference:
                 "Reference: the gaussian reference's closed form is the probit mixture of "
                 f"the logistic cumulant; use 'null' or 'plugin' for {self.cumulant!r} rows."
             )
+        if self.cumulant == "spectrum" and self.kind != "null":
+            raise ValueError(
+                "Reference: spectrum rows have no per-component closed form, so they take "
+                f"the null reference; got {self.kind!r}.")
+        if self.cumulant == "spectrum" and not self.Tmax > 0:
+            raise ValueError(
+                f"Reference: spectrum rows need their cutoff Tmax > 0; got {self.Tmax!r}.")
         if self.kind == "gaussian" and self.order not in _PROBIT_MIXTURES:
             raise ValueError(
                 f"Reference: no probit mixture of order {self.order}; have "
@@ -234,6 +267,8 @@ class Reference:
             return _mixture_tail_Tmax(self.order, tol)
         if self.cumulant == "cloglog":
             return cloglog_tail_Tmax(float(tol))
+        if self.cumulant == "spectrum":
+            return float(self.Tmax)
         return _psi_tail_Tmax(tol)
 
     def grid(self, Tmax: float, ntau: int):
@@ -242,7 +277,10 @@ class Reference:
             return _reference_grid(self.order, Tmax, ntau)
         if self.cumulant == "cloglog":
             return cloglog_frequency_grid(Tmax, ntau)
-        return _frequency_grid(Tmax, ntau)
+        tau, wq, psi = _frequency_grid(Tmax, ntau)
+        if self.cumulant == "spectrum":
+            return tau, wq, jnp.ones_like(tau)
+        return tau, wq, psi
 
     def pad(self, tol: float) -> float:
         """Margin the grid's period must clear beyond the reach (`spectral_ntau`): an
@@ -732,15 +770,21 @@ def _components(base, y, n):
 
 def _scale_abs(base, y, n):
     """`sum_r |s_r|` per row (n,): the row's total cumulant weight, for roundoff floors and
-    error weights (the signed total cancels for the two-group marginal)."""
+    error weights (the signed total cancels for the two-group marginal). Spectrum rows:
+    their `spectral_scale`, `INT |g''|`."""
+    if _is_spectrum(base):
+        return jnp.broadcast_to(jnp.asarray(base.spectral_scale(y), dtype=jnp.float64), (n,))
     _, comps = _components(base, y, n)
     return sum(jnp.abs(sr) for sr, _ in comps)
 
 
 def _offset_extent(base, y, offset):
     """`max_{i, r} |eta_i + c_ir|` over the components with nonzero weight: the farthest
-    point the Fourier sum must represent at rest."""
+    point the Fourier sum must represent at rest. Spectrum rows: their `spectral_extent`,
+    the farthest the support of `g_i''` sits from `eta_i`."""
     offset = jnp.asarray(offset)
+    if _is_spectrum(base):
+        return float(base.spectral_extent(y, offset))
     _, comps = _components(base, y, offset.shape[0])
     ext = 0.0
     for sr, cr in comps:
@@ -872,6 +916,11 @@ def _row_weights(aux, offset, base):
     n = aux.phi.shape[0]
     y, comps = _components(base, aux.y, n)
     t = aux.tau[None, :]
+    if _is_spectrum(base):  # the row's own spectrum is the multiplier (psi = 1)
+        mult, s_tot, mu = base.spectral_rows(aux.y, aux.tau)
+        phase = jnp.exp(1j * t * offset[:, None])
+        return (mult * aux.phi * phase, y, RowMoments(s_tot, s_tot * offset + mu, ()),
+                mult)
     mult = 0.0
     s_tot = jnp.zeros(n)
     se = jnp.zeros(n)
@@ -2223,6 +2272,14 @@ def row_terms(ref, aux, eta, v, base=Bernoulli(), rate=True):
     Phi = aux.phi * jnp.exp(-0.5 * v[:, None] * t2)
     cv, c1, c2 = _weights(aux.tau, aux.wq, aux.psi)
     ll, grad, curv = y * eta, y, jnp.zeros_like(eta)
+    if _is_spectrum(base):  # y eta - g(eta): g at rest plus the row's own Fourier residual
+        mult, s_tot, _ = base.spectral_rows(aux.y, aux.tau)
+        g0, g1, g2 = base.spectral_derivs(aux.y, eta)
+        R = (Phi - 1.0) * jnp.exp(1j * aux.tau[None, :] * eta[:, None]) * mult
+        ll = ll - (g0 - (_re_dot(R, cv) + aux.wq[0] * (-0.5 * Vt) * s_tot) / jnp.pi)
+        grad = grad - (g1 - (-_im_dot(R, c1)) / jnp.pi)
+        curv = curv + (g2 - (-_re_dot(R, c2)) / jnp.pi)
+        comps = ()
     for s, c in comps:  # the row is y eta - sum_r s_r A(eta + c_r)
         z = eta if c is None else eta + c
         phase = jnp.exp(1j * aux.tau[None, :] * z[:, None])
@@ -2280,6 +2337,11 @@ def spectral_null_loglik(aux, offset, base=Bernoulli(), ref=Reference()):
         aux = _fourier_aux(aux)
     _, comps = _components(base, aux.y, offset.shape[0])
     cv, _, _ = _weights(aux.tau, aux.wq, aux.psi)
+    if _is_spectrum(base):
+        mult, s_tot, _ = base.spectral_rows(aux.y, aux.tau)
+        resid = (aux.phi - 1.0) * jnp.exp(1j * aux.tau[None, :] * offset[:, None]) * mult
+        corr = (_re_dot(resid, cv) + aux.wq[0] * (-0.5 * aux.V) * s_tot) / jnp.pi
+        total = total - jnp.sum(base.spectral_derivs(aux.y, offset)[0] - corr)
     for s, c in comps:
         z = offset if c is None else offset + c
         phase = jnp.exp(1j * aux.tau[None, :] * z[:, None])
@@ -2439,6 +2501,9 @@ class CharFnSpectral(CharFnOffset):
 
     def ref_for(self, base) -> Reference:
         """The reference for `base`'s rows: the configured kind under their cumulant."""
+        if _is_spectrum(base):
+            return Reference(self.reference, self.mixture_order, "spectrum",
+                             Tmax=float(base.spectral_Tmax))
         return Reference(self.reference, self.mixture_order, cumulant_of(base))
 
     def log_exposure(self, base, y, X, effects, V0, offset_var=0.0, colmean=None):
