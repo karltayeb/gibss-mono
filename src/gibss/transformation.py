@@ -14,8 +14,9 @@ h(y) = s(g(y)) with g the rank map of y into [0, 1] and s a monotone B-spline
 (`monotone_spline.Transformation`), or h free at each cut (`StepTransformation`, ordinal
 data); its coefficients theta are a plug-in, the h-step's maximum of the ELBO.
 
-Every row is linear in eta plus shifted cumulants plus an eta-free constant, so the effect
-updates are the existing kernels on per-row aux built from (h_L, h_R):
+The logistic and Gumbel rows are linear in eta plus shifted cumulants plus an eta-free
+constant, so their effect updates are the existing kernels on per-row aux built from
+(h_L, h_R):
 
   * logistic: `response.SoftplusRows` on the logistic CF kernel (`cf_spectral`),
     y eta - s1 A(eta + c1) - s2 A(eta + c2). An exact row is `(1, 0, -, 2, -h)`.
@@ -26,8 +27,12 @@ updates are the existing kernels on per-row aux built from (h_L, h_R):
     for PH, exact plus left-censored for reverse PH) every row is y eta - e^{eta + log w},
     Poisson regression with offset log w (Aitkin and Clayton), and the effects run on the
     Poisson kernels instead: no Fourier grid at all.
-  * normal: `response.CensoredNormalRows` on the Gaussian-VI kernel, GH over the
-    Gaussian offset (the normal rows have no CF form, so no mixture law).
+  * normal: `windowed_rows.NormalWindowedRows` on the CF kernel. The normal rows'
+    curvature does not decay (log Phi is quadratic in its tail), so they enter through
+    their windowed curvature, which agrees with the row wherever eta has mass (the window
+    widens with eta's reach, `_cover_window`), with every offset law and every design
+    collapse. `route="vi"` keeps the older path: `response.CensoredNormalRows` on the
+    Gaussian-VI kernel by GH over the Gaussian offset (no mixture law there).
 
 Approximations, named:
 
@@ -39,7 +44,8 @@ Approximations, named:
      under the fit's offset law after each sweep (`update_h_step`), by projected Newton
      (`monotone_spline.maximize_h`). The rows' expectations are exact under every law:
      E A(c + o) and E G(c + o) by the CF identity on the kernel's grid
-     (`CharFnSpectral.sigmoid_law`, `cumulant=`), E e^o by the offset's MGF.
+     (`CharFnSpectral.sigmoid_law`, `cumulant=`), E e^o by the offset's MGF, the
+     windowed normal rows by their curvature against the law's CF (`WindowLaw`).
   4. Convergence (`check_convergence_step`): under the mixture law, the exact ELBO
      (`compute_elbo`, the exact rows' log h' included) moving less than `elbo_tolerance`
      over a sweep; under the approximate laws, the effects and h moving less than
@@ -49,6 +55,7 @@ Approximations, named:
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass, field, replace
 from functools import partial
 from typing import Any, NamedTuple
@@ -60,7 +67,14 @@ import numpy as np
 
 from . import glm
 from . import twogroup as TG
-from .cf_spectral import CharFnSpectral, _row_bucket, take_matrix_rows
+from .cf_spectral import (
+    CharFnSpectral,
+    Reference,
+    _row_bucket,
+    _umax,
+    ladder_ntau,
+    take_matrix_rows,
+)
 from .covariate_blocks import CovariateBlock
 from .engine import (
     GIBSSState,
@@ -87,6 +101,7 @@ from .monotone_spline import (
 from .poisson_offset import PoissonLogNormalOffset, log_kappa_dense, log_kappa_sparse
 from .response import (
     GH,
+    Bernoulli,
     CensoredNormalRows,
     HazardRows,
     LogNormal,
@@ -94,6 +109,13 @@ from .response import (
     Smoothed,
     SoftplusRows,
     log1mexp,
+)
+from .windowed_rows import (
+    NormalWindowedRows,
+    Window,
+    expectation_weights,
+    gaussian_cf,
+    windowed_expectation,
 )
 
 __all__ = [
@@ -217,6 +239,16 @@ class HLaw(NamedTuple):
     rows: Any = None
 
 
+class WindowLaw(NamedTuple):
+    """The offset law for the windowed normal rows (`windowed_rows`): the zero-mean CF
+    `phi` (n, ntau) of o_i on the grid `(tau, wq)` and its variance `V` (n,)."""
+
+    phi: Any
+    V: Any
+    tau: Any
+    wq: Any
+
+
 def _cumulant(error):
     return "logistic" if error == "logistic" else "cloglog"
 
@@ -240,7 +272,7 @@ def _needs_cumulant(error, design):
     Gumbel-min, interval for both)."""
     if error == "logistic":
         return True
-    if error == "normal":  # integrated by GH, never by a CF law
+    if error == "normal":  # the windowed rows carry their own law (`WindowLaw`)
         return False
     has_lo, has_hi = _flip(error, design)
     right = (has_lo > 0) & (has_hi <= 0)
@@ -256,6 +288,8 @@ def h_law(data, state, law_kind=None):
     kind = fs.offset_law if law_kind is None else law_kind
     n = data.X.shape[0]
     if fs.error == "normal":
+        if fs.route == "spectral":
+            return _windowed_law(data, state, kind, n)
         return _normal_law(state, kind, n)
     cumulant = _cumulant(fs.error)
     need = _needs_cumulant(fs.error, data.design)
@@ -302,8 +336,8 @@ def h_law(data, state, law_kind=None):
 
 
 def _normal_law(state, kind, n):
-    """The normal rows' law: GH over the Gaussian offset N(0, V_i) of every effect (the
-    GO law, which the ELBO uses too: E log Phi has no CF form, so the normal fit's ELBO is
+    """The vi route's normal rows' law: GH over the Gaussian offset N(0, V_i) of every
+    effect (the GO law, which the ELBO uses too: that route has no CF form, so its ELBO is
     the GO objective), or one node at the point law."""
     if kind == "point":
         return HLaw(offset=_point_law(), log_kappa=jnp.zeros(n))
@@ -311,23 +345,90 @@ def _normal_law(state, kind, n):
     return HLaw(offset=_gauss_law(ov, NORMAL_GH_ORDER), log_kappa=jnp.zeros(n))
 
 
+def _effects(state):
+    return [(jnp.asarray(e.alpha), jnp.asarray(e.mu), jnp.asarray(e.var))
+            for e in state.single_effects]
+
+
+def _eta_reach(data, state, kappa=8.0):
+    """How far eta_i = m_i + o_i reaches from 0 under the exact mixture law (the widest
+    of the three): every effect's largest live shift plus `kappa` sd of the whole offset.
+    The windowed rows' flat part must cover it."""
+    u = _umax(CharFnSpectral().design(data.X, getattr(data, "column_center", None)))
+    shift, var = 0.0, float(jnp.max(jnp.asarray(glm._offset_var(state, True)) + jnp.zeros(())))
+    for alpha, mu, _ in _effects(state):
+        live = alpha > 1e-10
+        shift += float(jnp.max(jnp.where(live, u * jnp.abs(mu), 0.0)))
+    m = float(jnp.max(jnp.abs(_z(state))))
+    return m + shift + kappa * math.sqrt(var)
+
+
+def _windowed_law(data, state, kind, n):
+    """The windowed normal rows' law: one node at the mean (point; `E g = g(m)`), or the
+    zero-mean CF of the moment-matched Gaussian (gaussian) or of the exact mixture
+    (mixture) on a grid with the window's Tmax and a period past the window and the
+    offsets' reach (`WindowLaw`)."""
+    fs = state.family_state
+    if kind == "point":
+        return HLaw(offset=_point_law(), log_kappa=jnp.zeros(n))
+    w = fs.window
+    reach = _eta_reach(data, state)
+    # E g~(m + o): the Fourier sum reads |m - x_g + o| up to |m| + half + reach
+    ntau = ladder_ntau(math.ceil(2.2 * (w.half + reach) * w.Tmax / (2.0 * math.pi)) + 1)
+    tau, wq, _ = Reference("null", cumulant="spectrum", Tmax=w.Tmax).grid(w.Tmax, ntau)
+    if kind == "gaussian":
+        V = jnp.zeros(n) + jnp.asarray(glm._offset_var(state, True))
+        return HLaw(offset=WindowLaw(gaussian_cf(V, tau), V, tau, wq), log_kappa=jnp.zeros(n))
+    effects = _effects(state)
+    ov = glm._nuisance_var(fs) + TG._blocks_var(fs)
+    key = (data, tuple(a for e in effects for a in e), ntau)
+    hit = fs.law_memo.get("window")
+    if (hit is not None and hit[0][0] is data and hit[0][2] == ntau
+            and len(hit[0][1]) == len(key[1])
+            and all(a is b for a, b in zip(hit[0][1], key[1]))
+            and np.array_equal(np.asarray(hit[1]), np.asarray(ov))):
+        return hit[2]
+    sm = CharFnSpectral()
+    colmean = getattr(data, "column_center", None)
+    phi, V = sm.mixture_cf(Bernoulli(), jnp.zeros(n), data.X, effects,
+                           sm.design(data.X, colmean), tau, wq, jnp.ones_like(tau),
+                           offset_var=ov, colmean=colmean)
+    out = HLaw(offset=WindowLaw(phi, jnp.zeros(n) + V, tau, wq), log_kappa=jnp.zeros(n))
+    fs.law_memo["window"] = (key, ov, out)
+    return out
+
+
 # the fixed covariates' prior variance: diffuse on any reasonable covariate scale
 COVARIATE_PRIOR_VARIANCE = 1e6
 
 
-# GH nodes over the Gaussian offset for the normal rows (effect updates, h-step, ELBO)
+# GH nodes over the Gaussian offset for the normal rows on the vi route
 NORMAL_GH_ORDER = 20
+
+# the windowed normal rows' window (`windowed_rows.Window`): the curvature's spectrum is
+# below 1e-11 by t = 8 for every censoring type, so Tmax = 10 has headroom
+NORMAL_WINDOW = Window(R=12.0, sigma=1.0, Tmax=10.0)
 
 
 # ---------------------------------------------------------------- expected rows
 
 
-@partial(jax.jit, static_argnums=0)
-def expected_rows(error, h_lo, h_hi, m, law, exact, has_lo, has_hi):
+@partial(jax.jit, static_argnums=0, static_argnames="window")
+def expected_rows(error, h_lo, h_hi, m, law, exact, has_lo, has_hi, window=None):
     """Per row, `E log P(Y_i in (L_i, R_i] | eta_i)` over eta_i = m_i + o_i under the
     `HLaw` (the exact rows' log h' left out), in the kernel's frame (`m` is eta~'s mean
     for Gumbel-min): the linear term exactly, each cumulant by `twogroup.expect_cumulant`,
-    the rate term by the offset's MGF; the normal rows by GH over the offset."""
+    the rate term by the offset's MGF; the normal rows by GH over the offset, or under a
+    `WindowLaw` exactly through their windowed curvature (`window`)."""
+    if error == "normal" and isinstance(law.offset, WindowLaw):
+        row = NormalWindowedRows(window)
+        params = (h_lo, h_hi, exact, has_lo, has_hi)
+        _, c, _ = row.build(params)
+        g_m = row._ll(params, m)[0]
+        lw = law.offset
+        wts = expectation_weights(lw.phi, lw.V, m, lw.tau, lw.wq, -window.half, window.step,
+                                  window.size)
+        return windowed_expectation(g_m, c, wts)
     if error == "normal":
         o = law.offset.sd * law.offset.nodes  # (k, n) or (k, 1)
         ll, _, _ = CensoredNormalRows().terms(
@@ -350,17 +451,17 @@ def expected_rows(error, h_lo, h_hi, m, law, exact, has_lo, has_hi):
     return val.at[r].add(-s[r] * TG.expect_cumulant(law.offset, (m + c)[r], cumulant))
 
 
-@partial(jax.jit, static_argnums=0)
-def _h_terms(error, h_lo, h_hi, m, law, masks):
-    return elementwise_terms(lambda u, v: expected_rows(error, u, v, m, law, *masks),
-                             h_lo, h_hi)
+@partial(jax.jit, static_argnums=0, static_argnames="window")
+def _h_terms(error, h_lo, h_hi, m, law, masks, window=None):
+    return elementwise_terms(
+        lambda u, v: expected_rows(error, u, v, m, law, *masks, window=window), h_lo, h_hi)
 
 
-def _row_values(error, design, theta, m, law):
+def _row_values(error, design, theta, m, law, window=None):
     theta = jnp.asarray(theta)
     h_lo, h_hi = design.ends(theta)
     return expected_rows(error, h_lo, h_hi, m, law, design.exact, design.has_lo,
-                         design.has_hi)
+                         design.has_hi, window=window)
 
 
 # ---------------------------------------------------------------- data and state
@@ -413,6 +514,8 @@ class TransformationFamilyState(glm.GLMFamilyState):
 
     error: str = "logistic"
     route: str = "spectral"  # "spectral" | "poisson" | "vi"
+    # the normal rows' window on the spectral route (`windowed_rows.Window`), else None
+    window: Any = None
     offset_law: str = "mixture"
     theta: Any = None
     transformation: Any = None  # monotone_spline.Transformation, for predict_h
@@ -446,27 +549,31 @@ class TransformationFamilyState(glm.GLMFamilyState):
 
 
 def _route(error, design):
-    if error == "normal":
-        return "vi"
+    if error == "normal":  # the windowed rows on the CF kernel
+        return "spectral"
     return "poisson" if not _needs_cumulant(error, design) else "spectral"
 
 
-def _response_for(error, route, offset_law):
+def _response_for(error, route, offset_law, window=None):
     """(response, kernel) per route and law. Spectral: the CF kernel on SoftplusRows or
     HazardRows. Poisson: the plug-in (point), the lognormal Gaussian-law smoother, or the
     analytic Q2 CAVI smoother (mixture), as `methods.fit_glm_susie` resolves them. VI
-    (normal rows): GH over the Gaussian offset on the vi kernel (gIBSS-GO), or the
-    plug-in rows on vi_gh (point)."""
+    (normal rows, `route="vi"`): GH over the Gaussian offset on the vi kernel (gIBSS-GO),
+    or the plug-in rows on vi_gh (point). The normal rows' default is the spectral route,
+    on their windowed curvature (`windowed_rows`)."""
     if route == "vi":
         if offset_law == "mixture":
             raise ValueError(
-                "error='normal' integrates the other effects as one Gaussian (offset_law="
-                "'gaussian', gIBSS-GO, the default) or at their mean ('point'): E log Phi "
-                "has no characteristic-function form for the exact mixture law.")
+                "route='vi' integrates the normal rows' other effects as one Gaussian "
+                "(offset_law='gaussian', gIBSS-GO) or at their mean ('point'); the exact "
+                "mixture law is on the default route (route='spectral', the windowed rows).")
         if offset_law == "point":
             return CensoredNormalRows(), "vi_gh"
         return Smoothed(CensoredNormalRows(), GH(order=NORMAL_GH_ORDER)), "vi"
     if route == "spectral":
+        if error == "normal":
+            return Smoothed(NormalWindowedRows(window),
+                            CharFnSpectral(offset_law=offset_law)), None
         base = SoftplusRows() if error == "logistic" else HazardRows()
         return Smoothed(base, CharFnSpectral(offset_law=offset_law)), None
     if offset_law == "point":
@@ -481,6 +588,8 @@ def _with_h(fs, data, theta):
     d = data.design
     theta = jnp.asarray(theta)
     rows = kernel_rows(fs.error, *d.ends(theta), d.exact, d.has_lo, d.has_hi)
+    if fs.route == "spectral" and fs.error == "normal":
+        return replace(fs, theta=theta, rows=fs.response.base.build(rows[0]))
     if fs.route in ("spectral", "vi"):
         return replace(fs, theta=theta, rows=rows[0])
     return replace(fs, theta=theta, glm_offset=rows[0][3])
@@ -500,13 +609,15 @@ def _maximize(data, fs, m, law):
     d = data.design
     masks = (d.exact, d.has_lo, d.has_hi)
     m = jnp.asarray(m)
-    return maximize_h(d, lambda a, b: _h_terms(fs.error, a, b, m, law, masks), fs.theta,
-                      penalty=fs.penalty)
+    return maximize_h(d, lambda a, b: _h_terms(fs.error, a, b, m, law, masks,
+                                               window=fs.window),
+                      fs.theta, penalty=fs.penalty)
 
 
 def update_h_step(data, state):
     """theta at the coordinate maximum of `sum_i E log P(Y_i | eta_i) + sum_exact log h'`
     under the fit's offset law, the effects fixed; then the rows rebuilt."""
+    state = _cover_window(data, state)
     fs = state.family_state
     if not fs.estimate_h:
         return state
@@ -514,6 +625,20 @@ def update_h_step(data, state):
     fs = _with_h(fs, data, fit.theta)
     fs = replace(fs, h_iterations=list(fs.h_iterations) + [fit.iterations])
     return replace(state, family_state=fs)
+
+
+def _cover_window(data, state):
+    """Widen the windowed rows' window (and rebuild the rows) when eta's reach under the
+    mixture law leaves its flat part; a no-op off the windowed route."""
+    fs = state.family_state
+    if fs.window is None:
+        return state
+    reach = _eta_reach(data, state)
+    if fs.window.covers(reach):
+        return state
+    w = fs.window.widened(reach)
+    fs = replace(fs, window=w, response=replace(fs.response, base=NormalWindowedRows(w)))
+    return replace(state, family_state=_with_h(fs, data, fs.theta))
 
 
 def maximize_h_at(data, state, law_kind=None):
@@ -544,7 +669,8 @@ def update_effect_index_step(data, l, state):
 def update_covariate_blocks_step(data, state):
     """Each covariate block's Gaussian factor given everything else (`glm.
     estimate_covariate_blocks_step`) on the route's current rows: the spectral kernel's
-    rows, the normal rows on the vi kernel, the Poisson route's events with offset log w."""
+    rows (the windowed normal rows among them), the normal rows on the vi kernel, the
+    Poisson route's events with offset log w."""
     fs = state.family_state
     if not fs.covariate_blocks:
         return state
@@ -566,7 +692,8 @@ def compute_elbo(data, state):
     log g', so it is the density of y on its own scale)."""
     fs = state.family_state
     law = h_law(data, state, "mixture")
-    ll = float(jnp.sum(_row_values(fs.error, data.design, fs.theta, _z(state), law)))
+    ll = float(jnp.sum(_row_values(fs.error, data.design, fs.theta, _z(state), law,
+                                   window=fs.window)))
     ll += float(data.design.log_jacobian(jnp.asarray(fs.theta)))
     kl = float(sum(float(e.kl) for e in state.single_effects))
     kl += float(sum(float(b.kl) for b in fs.covariate_blocks))
@@ -575,8 +702,8 @@ def compute_elbo(data, state):
 
 def _exact_law(fs):
     """Does the fit integrate the exact model (the mixture law, CAVI in Q2)? The normal
-    rows have no mixture law."""
-    return fs.offset_law == "mixture" and fs.error != "normal"
+    rows have it on the windowed route only."""
+    return fs.offset_law == "mixture" and fs.route != "vi"
 
 
 def check_convergence_step(data, prev_state, state):
@@ -628,12 +755,14 @@ def initialize_state(data, error, L=1, offset_law="mixture", family_state_kwargs
     p = data.X.shape[1]
     n = data.X.shape[0]
     route = _route(error, data.design) if route is None else route
-    response, kernel = _response_for(error, route, offset_law)
+    window = NORMAL_WINDOW if (error == "normal" and route == "spectral") else None
+    response, kernel = _response_for(error, route, offset_law, window)
     kw = {
         "response": response,
         "error": error,
         "route": route,
         "offset_law": offset_law,
+        "window": window,
         "intercept": "shared",
         "estimate_intercept": False,
         "intercept_value": 0.0,
@@ -707,8 +836,8 @@ def fit_transformation_susie(
     then a monotone B-spline of `degree` with `n_interior` quantile knots (0: Bernstein) and an optional
     second-difference `penalty`. `offset_law` is how the other effects enter each update
     and the h-step ("mixture" CAVI in Q2, the default; "gaussian" gIBSS-GO; "point"
-    gIBSS); None picks "mixture", or "gaussian" for the normal rows, which have no
-    mixture law (E log Phi has no CF form). `estimate_h=False` keeps h at the
+    gIBSS); None picks "mixture", or "gaussian" for the normal rows on `route="vi"`,
+    which has no mixture law. `estimate_h=False` keeps h at the
     no-covariate fit.
 
     `covariates` (n, k), or (n,): fixed covariates, always in the model, as one Gaussian
@@ -733,13 +862,15 @@ def fit_transformation_susie(
 
     The Gumbel laws run on the Poisson kernels when no row needs the cumulant G (exact
     plus right-censored rows for "gumbel_min", exact plus left-censored for
-    "gumbel_max"), else on the Mellin kernel; `route="spectral"` forces the latter.
+    "gumbel_max"), else on the Mellin kernel; `route="spectral"` forces the latter. The
+    normal rows run on the CF kernel by their windowed curvature (`windowed_rows`);
+    `route="vi"` runs them by GH on the Gaussian-VI kernel instead.
 
     Returns the fitted GIBSSState: PIPs in `state.single_effects[l].alpha`, effects on
     X; `state.family_state.theta` and `.transformation` give h (`predict_h`)."""
     error = _error_name(error)
     if offset_law is None:
-        offset_law = "gaussian" if error == "normal" else "mixture"
+        offset_law = "gaussian" if (error == "normal" and route == "vi") else "mixture"
     if offset_law not in ("point", "gaussian", "mixture"):
         raise ValueError(f"offset_law must be point, gaussian or mixture; got {offset_law!r}")
     response = CensoredResponse.from_bounds(lower, upper)

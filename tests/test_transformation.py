@@ -204,8 +204,8 @@ def test_aliases_and_refusals():
     X, y = _sim("gumbel_min", rng, n=120, p=8)
     st = TM.fit_transformation_susie(X, y, error="proportional_hazards", L=1, max_iter=3)
     assert st.family_state.error == "gumbel_min" and st.family_state.route == "poisson"
-    with pytest.raises(ValueError, match="no characteristic-function form"):
-        TM.fit_transformation_susie(X, y, error="normal", offset_law="mixture")
+    with pytest.raises(ValueError, match="mixture law is on the default route"):
+        TM.fit_transformation_susie(X, y, error="normal", offset_law="mixture", route="vi")
     with pytest.raises(ValueError, match="unknown error"):
         TM.fit_transformation_susie(X, y, error="weibull")
 
@@ -279,10 +279,10 @@ def test_normal_two_bins_is_probit_evidence():
 
 
 def test_normal_fit_recovers_signal():
-    """Censored normal rows (right-censored and current-status rows) on the vi kernel,
-    with a fixed covariate: both true features with their signs, the covariate's
-    coefficient; it stops on parameter movement (no mixture law,
-    no exact ELBO)."""
+    """Censored normal rows (right-censored and current-status rows) on the CF kernel
+    (the windowed rows, `windowed_rows`), with a fixed covariate: both true features with
+    their signs, the covariate's coefficient; the mixture law's exact ELBO rises every
+    sweep."""
     rng = np.random.default_rng(11)
     n, p = 200, 6
     X = rng.normal(size=(n, p))
@@ -296,7 +296,8 @@ def test_normal_fit_recovers_signal():
     hi = np.where(left, np.where(y > c, np.inf, c), np.where(y <= c, y, np.inf))
     st = TM.fit_transformation_susie(X, lo, hi, error="normal", L=2, covariates=z)
     fs = st.family_state
-    assert fs.route == "vi" and st.converged and fs.elbo_history == []
+    assert fs.route == "spectral" and st.converged
+    assert np.all(np.diff(fs.elbo_history) > -1e-6)
     assert 0.4 < float(fs.covariate_blocks[0].mean[0]) < 1.0
     pip = 1.0 - np.prod([1.0 - e.alpha for e in st.single_effects], axis=0)
     assert pip[2] > 0.95 and pip[5] > 0.95
