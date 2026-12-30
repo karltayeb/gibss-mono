@@ -331,7 +331,8 @@ class MixtureGH(Smoother):
         shift = eta_k[None] + jnp.asarray(means)[None] + sd[None] * node  # (order, *eta, K)
         ll, g, w = base.terms(shift, _tmap(lambda a: a[None], y_k))
         W = wj.reshape((self.order,) + (1,) * m) * pi[None]  # (order, *eta, K)
-        red = lambda t: jnp.sum(W * t, axis=(0, -1))
+        def red(t):
+            return jnp.sum(W * t, axis=(0, -1))
         return red(ll), red(g), red(w)
 
 
@@ -671,7 +672,8 @@ class Compress(Smoother):
         )
         sll, sg, sw = self.inner.terms(base, znodes, inner_aux)  # each (n, M+1)
         bll, bg, bw = base.cumulant_terms(znodes + obar[:, None])  # plug-in at shift
-        fit = lambda vals: vals @ Vinv.T  # (n, M+1) samples -> (n, M+1) coeffs
+        def fit(vals):
+            return vals @ Vinv.T  # (n, M+1) samples -> (n, M+1) coeffs
         coef_ll = fit(sll - bll)
         coef_g = fit(sg - bg)
         coef_w = fit(sw - bw)
@@ -715,7 +717,8 @@ class Compress(Smoother):
         yu = base.unit_aux(y)  # y-free fold: the per-trial residual
         sll, sg, sw = SelfNormQuad().terms(base, znodes, (yu, x, b_nodes, logW))
         bll, bg, bw = base.cumulant_terms(znodes + obar[:, None])  # plug-in at shift
-        fit = lambda vals: vals @ Vinv.T
+        def fit(vals):
+            return vals @ Vinv.T
         return y, obar, center, halfwidth, fit(sll - bll), fit(sg - bg), fit(sw - bw)
 
     def build_selfnorm_init(self, base, y, x, b_nodes, logW, V0):
@@ -737,7 +740,8 @@ class Compress(Smoother):
         yu = base.unit_aux(y)  # y-free fold: the per-trial residual
         sll, sg, sw = SelfNormQuad().terms(base, znodes, (yu, x, b_nodes, logW))
         bll, bg, bw = base.cumulant_terms(znodes)  # plug-in at obar=0 (mean in eta)
-        fit = lambda vals: vals @ Vinv.T
+        def fit(vals):
+            return vals @ Vinv.T
         # cumulant residuals cr = A^(1) - A(z); aux stores (-cr0, -cr1, cr2), so
         # cr0 = -fit(sll - bll) matches the Gaussian init convention (init = (cr0,cr1,cr2,V0)).
         return (-fit(sll - bll), -fit(sg - bg), fit(sw - bw), V0)
@@ -766,7 +770,8 @@ class Compress(Smoother):
         n = _rows(y)
         xnodes_np, Vinv_np = _cheb_fit_matrix(self.M)
         xnodes, Vinv = jnp.asarray(xnodes_np), jnp.asarray(Vinv_np)
-        fit = lambda vals: vals @ Vinv.T
+        def fit(vals):
+            return vals @ Vinv.T
 
         s = jnp.zeros(n)  # cumulative mean shift
         V = jnp.zeros(n)  # cumulative variance
@@ -835,7 +840,8 @@ class Compress(Smoother):
         nnz = vals_all.shape[0]
         xnodes_np, Vinv_np = _cheb_fit_matrix(self.M)
         xnodes, Vinv = jnp.asarray(xnodes_np), jnp.asarray(Vinv_np)
-        fit = lambda v: v @ Vinv.T
+        def fit(v):
+            return v @ Vinv.T
 
         C = min(int(entry_chunk), nnz)
         nchunks = -(-nnz // C)
@@ -893,7 +899,8 @@ class Compress(Smoother):
                 r_arg = zc[:, :, None] + o[:, None, :]
                 tt = jnp.clip((r_arg - center_prev[rc][:, None, None]) / hw_prev[rc][:, None, None], -1., 1.)
                 Wc = wwc[:, None, :]  # (C, 1, Q)
-                ss = lambda v: jax.ops.segment_sum(v, rc, num_segments=n)
+                def ss(v):
+                    return jax.ops.segment_sum(v, rc, num_segments=n)
                 return a_arg, tt, Wc, ss
 
             tz = jnp.clip((znodes - center_prev[:, None]) / hw_prev[:, None], -1., 1.)
@@ -985,7 +992,8 @@ class Compress(Smoother):
         nnz = vals_all.shape[0]
         xnodes_np, Vinv_np = _cheb_fit_matrix(self.M)
         xnodes, Vinv = jnp.asarray(xnodes_np), jnp.asarray(Vinv_np)
-        fit = lambda v: v @ Vinv.T
+        def fit(v):
+            return v @ Vinv.T
 
         C = min(int(entry_chunk), nnz)
         nchunks = -(-nnz // C)
@@ -1049,7 +1057,8 @@ class Compress(Smoother):
                 t_bg = jnp.clip((zc[:, :, None] + o_bg[:, None, :]
                                  - center_prev[rc][:, None, None]) / hw_prev[rc][:, None, None], -1., 1.)
                 Wc = wwc[:, None, :]  # (C, 1, Q)
-                ss = lambda v: jax.ops.segment_sum(v, rc, num_segments=n)
+                def ss(v):
+                    return jax.ops.segment_sum(v, rc, num_segments=n)
                 return a_sp, a_bg, t_sp, t_bg, Wc, ss
 
             bg_args = (base, znodes, s_prev, c, b_nodes, W_all,
@@ -1151,7 +1160,8 @@ class Compress(Smoother):
         wgh = jnp.asarray(np.exp(logw_np) / np.sqrt(np.pi))  # sum to 1
         xnodes_np, Vinv_np = _cheb_fit_matrix(self.M)
         xnodes, Vinv = jnp.asarray(xnodes_np), jnp.asarray(Vinv_np)
-        fit = lambda vals: vals @ Vinv.T
+        def fit(vals):
+            return vals @ Vinv.T
 
         s = jnp.zeros(n)  # cumulative mean shift s_m
         V = jnp.zeros(n)  # cumulative variance V_m
@@ -1234,7 +1244,8 @@ class Compress(Smoother):
         wgh = jnp.asarray(np.exp(logw_np) / np.sqrt(np.pi))
         xnodes_np, Vinv_np = _cheb_fit_matrix(self.M)
         xnodes, Vinv = jnp.asarray(xnodes_np), jnp.asarray(Vinv_np)
-        fit = lambda v: v @ Vinv.T
+        def fit(v):
+            return v @ Vinv.T
 
         # entries padded to a whole number of chunks; padding carries weight 0.
         C = min(int(entry_chunk), nnz)
@@ -1291,7 +1302,8 @@ class Compress(Smoother):
                 r_arg = zc[:, :, None] + o[:, None, :]
                 tt = jnp.clip((r_arg - center_prev[rc][:, None, None]) / hw_prev[rc][:, None, None], -1., 1.)
                 Wc = wc[:, None, None] * wgh[None, None, :]
-                ss = lambda v: jax.ops.segment_sum(v, rc, num_segments=n)
+                def ss(v):
+                    return jax.ops.segment_sum(v, rc, num_segments=n)
                 return a_arg, tt, Wc, ss
 
             tz = jnp.clip((znodes - center_prev[:, None]) / hw_prev[:, None], -1., 1.)
