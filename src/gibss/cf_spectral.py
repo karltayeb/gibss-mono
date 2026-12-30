@@ -2720,7 +2720,10 @@ class CharFnSpectral(CharFnOffset):
         within `cheb_tol`; the exact feature scan past the ladder."""
         cv, c1, c2 = (jnp.abs(w) for w in _weights(tau, wq, psi))
         n = design.Xb.shape[1]
-        ns = float(jnp.sum(_scale_abs(base, y, n)))
+        if _is_spectrum(base):  # psi = 1: the rows' own spectra carry the decay
+            ns = jnp.sum(jnp.abs(base.spectral_rows(y, tau)[0]), axis=0)
+        else:
+            ns = float(jnp.sum(_scale_abs(base, y, n)))
         U = float(jnp.max(_umax(design)))
         w = ns * (cv + c1 * U + c2 * U**2) / jnp.pi
 
@@ -2767,10 +2770,12 @@ class CharFnSpectral(CharFnOffset):
         m, v = (jnp.asarray(a, dtype=jnp.float64) for a in law)
         s = jnp.sqrt(v)
         n = aux.phi.shape[0]
-        sw = _scale_abs(base, aux.y, n)
         zeta = _zeta(self.ref, aux)
         amp = jnp.abs(aux.phi) + (0.0 if zeta is None else jnp.abs(zeta))
-        wabs = amp.T @ sw  # sum_i s_i (|W_ik| + |Z_ik|)
+        if _is_spectrum(base):  # psi = 1: each row's own spectrum is its weight
+            wabs = jnp.sum(amp * jnp.abs(base.spectral_rows(aux.y, aux.tau)[0]), axis=0)
+        else:
+            wabs = amp.T @ _scale_abs(base, aux.y, n)  # sum_i s_i (|W_ik| + |Z_ik|)
         lo = 0 if floor is None else floor.theta.shape[0]
         for N in cheb_ladder(n if n_rows is None else n_rows, self.cheb_min_gain):
             if N < lo:
