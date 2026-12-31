@@ -71,7 +71,7 @@ from scipy.stats import norm
 
 from . import glm
 from . import transformation as TM
-from . import twogroup as TG
+from . import offset_law as OL
 from .cf_spectral import CharFnSpectral
 from .covariate_blocks import CovariateBlock
 from .engine import (
@@ -484,7 +484,7 @@ def _expect_sum(law, y, s, c, m, cumulant="logistic"):
     if law.offset is None:
         EA = jax.nn.softplus(m[:, None] + C)
     else:
-        EA = jax.vmap(lambda cc: TG.expect_cumulant(law.offset, m + cc, cumulant),
+        EA = jax.vmap(lambda cc: OL.expect_cumulant(law.offset, m + cc, cumulant),
                       in_axes=1, out_axes=1)(C)
     return y * m - jnp.sum(S * EA, axis=1)
 
@@ -675,7 +675,7 @@ def offset_nodes(data, state, K=H_NODES):
         x, w = np.polynomial.hermite.hermgauss(K)
         return (m[:, None] + jnp.sqrt(V)[:, None] * jnp.asarray(np.sqrt(2.0) * x),
                 jnp.broadcast_to(jnp.asarray(w / np.sqrt(np.pi)), (n, K)))
-    ov = glm._nuisance_var(fs) + TG._blocks_var(fs)
+    ov = glm._nuisance_var(fs) + glm._blocks_var(fs)
     nodes, w = offset_rule(data.X, TM._effects(state), ov, K,
                            colmean=getattr(data, "column_center", None))
     nodes = nodes - jnp.sum(w * nodes, axis=1, keepdims=True)

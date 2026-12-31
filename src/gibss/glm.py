@@ -396,6 +396,21 @@ def _blocks_sum(fs, field_name, skip):
     return total
 
 
+def psi_rest(state):
+    """The mean of psi without b0, (n,): the effects' message mean, `glm_offset` and every
+    covariate block's Z_b m_b. b0's mean is added by each caller (the b0 update integrates
+    q(b0) itself)."""
+    fs = state.family_state
+    rest = (fs.glm_offset + jnp.asarray(state.total_message.mean)
+            + _blocks_sum(fs, "eta", None))
+    return jnp.broadcast_to(jnp.asarray(rest, dtype=float), jnp.shape(state.total_message.mean))
+
+
+def _blocks_var(fs):
+    """Per-row variance of the covariate blocks' contribution to psi (0.0 without blocks)."""
+    return _blocks_sum(fs, "row_var", None)
+
+
 def _ri_mean(fs, skip=None):
     """The per-row factors' posterior mean in eta: the random intercept's m_i plus each
     covariate block's Z_b m_b, or scalar 0.0 when none is on. `skip` drops the block being

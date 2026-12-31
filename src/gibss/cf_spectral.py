@@ -2672,7 +2672,7 @@ class CharFnSpectral(CharFnOffset):
                              * ghat(t) dt,
 
         the z-derivative of the module identity (`ghat` the logistic kernel). Returns a dict
-        (the fields of `twogroup.OffsetLaw`): the CF `phi` on the grid `tau`; the trapezoid
+        (the fields of `offset_law.OffsetLaw`): the CF `phi` on the grid `tau`; the trapezoid
         weights `w1 = wq ghat / t` (0 at t = 0, where the integrand vanishes); `zmax`, the
         half-range beyond which the residual is below `e^{-decay}` and `sigma(z)` is
         returned instead; for the cumulant, `E A(z + o) - A(z) = (1/pi) INT Re[e^{itz}(1 -
@@ -2681,7 +2681,7 @@ class CharFnSpectral(CharFnOffset):
         V_i / 2` (n,), with `wq0`; and `w2 = wq ghat`, the weights of `E sigma'(z + o) -
         sigma'(z) = (1/pi) INT Re[e^{itz}(phi - 1)] ghat dt`. `reach_var` widens the
         window (and the grid) for a Gaussian offset of up to that variance added to the
-        law later (`twogroup.law_plus`).
+        law later (`offset_law.law_plus`).
 
         The residual decays like `e^{-(|z| - R)}` outside the offset's reach `R` (every
         effect's largest shift, twice for the centering, plus `kappa` sd), so `zmax = R +
@@ -2691,9 +2691,9 @@ class CharFnSpectral(CharFnOffset):
         factors.
 
         `cumulant="cloglog"` builds the same law on the Mellin kernel's grid, for `E G(z +
-        o)` (`twogroup.expect_cumulant`): `cv` and `w1`, `w2` are then complex and
+        o)` (`offset_law.expect_cumulant`): `cv` and `w1`, `w2` are then complex and
         every sum reads `Re` of the weight times the integrand. The logistic-only readers
-        (`twogroup.expect_sigmoid`, `expect_marginal`) refuse it."""
+        (`offset_law.expect_sigmoid`, `expect_marginal`) refuse it."""
         n = X.shape[0]
         u = _umax(design)
         shift = 0.0

@@ -72,7 +72,7 @@ import jax.numpy as jnp
 import numpy as np
 
 from . import glm
-from . import twogroup as TG
+from . import offset_law as OL
 from .cf_spectral import (
     CharFnSpectral,
     Reference,
@@ -238,7 +238,7 @@ def _flip(error, design):
 
 class HLaw(NamedTuple):
     """The offset law the h-step and the ELBO average the rows with: `offset`, a
-    `twogroup.OffsetLaw` for the rows' cumulant (GH form with one node at the point law,
+    `offset_law.OffsetLaw` for the rows' cumulant (GH form with one node at the point law,
     else the CF form on the kernel's grid), or None when no row has a cumulant; and
     `log_kappa` (n,), log E e^{o_i}, for the Gumbel rows' rate term. `rows` (k,) or None:
     the rows `offset` covers (`TransformationData.cf_rows`), None for every row."""
@@ -267,14 +267,14 @@ def _cumulant(error):
 
 def _point_law():
     """The plug-in: eta at its mean (one GH node at sd 0)."""
-    return TG.OffsetLaw(jnp.zeros(()), jnp.zeros((1, 1)), jnp.ones((1, 1)))
+    return OL.OffsetLaw(jnp.zeros(()), jnp.zeros((1, 1)), jnp.ones((1, 1)))
 
 
 def _gauss_law(var, order):
     """o_i ~ N(0, var_i) by `order`-node GH."""
     nodes, wts = np.polynomial.hermite.hermgauss(order)
     sd = jnp.sqrt(2.0 * jnp.maximum(jnp.asarray(var, dtype=float), 0.0))
-    return TG.OffsetLaw(sd, jnp.asarray(nodes)[:, None],
+    return OL.OffsetLaw(sd, jnp.asarray(nodes)[:, None],
                         jnp.asarray(wts / np.sqrt(np.pi))[:, None])
 
 
@@ -318,12 +318,12 @@ def h_law(data, state, law_kind=None):
         law = None
         if need:
             X0 = jnp.zeros((k, 1))
-            law = TG.OffsetLaw(**sm.sigmoid_law(X0, [], sm.design(X0, None),
+            law = OL.OffsetLaw(**sm.sigmoid_law(X0, [], sm.design(X0, None),
                                                 offset_var=take(ov), cumulant=cumulant))
         return HLaw(offset=law, log_kappa=0.5 * ov, rows=None if rows is None else jnp.asarray(rows))
     effects = [(jnp.asarray(e.alpha), jnp.asarray(e.mu), jnp.asarray(e.var))
                for e in state.single_effects]
-    ov = glm._nuisance_var(fs) + TG._blocks_var(fs)
+    ov = glm._nuisance_var(fs) + glm._blocks_var(fs)
     # the h-step and the ELBO of one sweep read the same effects: build the law once
     key = (data, tuple(a for e in effects for a in e))
     hit = fs.law_memo.get("mixture")
@@ -334,7 +334,7 @@ def h_law(data, state, law_kind=None):
     law = None
     if need:
         ov_c = take(ov) if jnp.ndim(ov) >= 1 else ov
-        law = TG.OffsetLaw(**sm.sigmoid_law(Xc, effects, sm.design(Xc, colmean),
+        law = OL.OffsetLaw(**sm.sigmoid_law(Xc, effects, sm.design(Xc, colmean),
                                             offset_var=ov_c, colmean=colmean,
                                             cumulant=cumulant))
     if isinstance(data.X, jsparse.BCOO):
@@ -414,7 +414,7 @@ def _windowed_law(data, state, kind, n):
         return HLaw(offset=WindowLaw(gaussian_cf(V, tau), V, tau, wq, centre),
                     log_kappa=0.5 * V)
     effects = _effects(state)
-    ov = glm._nuisance_var(fs) + TG._blocks_var(fs)
+    ov = glm._nuisance_var(fs) + glm._blocks_var(fs)
     key = (data, tuple(a for e in effects for a in e), ntau, centre)
     hit = fs.law_memo.get("window")
     if (hit is not None and hit[0][0] is data and hit[0][2] == ntau and hit[0][3] is centre
@@ -500,7 +500,7 @@ def _windowed_row(error, window):
 def expected_rows(error, h_lo, h_hi, m, law, exact, has_lo, has_hi, row=None):
     """Per row, `E log P(Y_i in (L_i, R_i] | eta_i)` over eta_i = m_i + o_i under the
     `HLaw` (the exact rows' log h' left out), in the kernel's frame (`m` is eta~'s mean
-    for Gumbel-min): the linear term exactly, each cumulant by `twogroup.expect_cumulant`,
+    for Gumbel-min): the linear term exactly, each cumulant by `offset_law.expect_cumulant`,
     the rate term by the offset's MGF; the normal rows by GH over the offset. Under a
     `WindowLaw`, the windowed rows `row` (`windowed_rows`) of any law, through their
     windowed curvature, and their exposure term by the offset's MGF."""
@@ -515,8 +515,8 @@ def expected_rows(error, h_lo, h_hi, m, law, exact, has_lo, has_hi, row=None):
     cumulant = _cumulant(error)
     if error == "logistic":
         (y, s1, c1, s2, c2), const = kernel_rows(error, h_lo, h_hi, exact, has_lo, has_hi)
-        return (y * m - s1 * TG.expect_cumulant(law.offset, m + c1, cumulant)
-                - s2 * TG.expect_cumulant(law.offset, m + c2, cumulant) + const)
+        return (y * m - s1 * OL.expect_cumulant(law.offset, m + c1, cumulant)
+                - s2 * OL.expect_cumulant(law.offset, m + c2, cumulant) + const)
     (y, s, c, log_w), has_rate, const = kernel_rows(error, h_lo, h_hi, exact, has_lo, has_hi)
     val = y * m + const
     lw = jnp.where(has_rate > 0, log_w, 0.0)
@@ -524,9 +524,9 @@ def expected_rows(error, h_lo, h_hi, m, law, exact, has_lo, has_hi, row=None):
     if law.offset is None:
         return val
     if law.rows is None:
-        return val - s * TG.expect_cumulant(law.offset, m + c, cumulant)
+        return val - s * OL.expect_cumulant(law.offset, m + c, cumulant)
     r = law.rows  # the cumulant only where some row has one; the rest is closed form
-    return val.at[r].add(-s[r] * TG.expect_cumulant(law.offset, (m + c)[r], cumulant))
+    return val.at[r].add(-s[r] * OL.expect_cumulant(law.offset, (m + c)[r], cumulant))
 
 
 @partial(jax.jit, static_argnums=0, static_argnames="row")
@@ -696,7 +696,7 @@ def _z(state):
     """The posterior-mean predictor (kernel frame), without the rows' shifts: the Poisson
     route's `glm_offset` is log w, part of the rows, so it comes back out of `psi_rest`."""
     fs = state.family_state
-    return fs.intercept_value + TG.psi_rest(state) - fs.glm_offset
+    return fs.intercept_value + glm.psi_rest(state) - fs.glm_offset
 
 
 # ---------------------------------------------------------------- engine steps
