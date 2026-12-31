@@ -158,6 +158,11 @@ REACH = 7.0
 MAX_WINDOW = 64
 # the default grid: atoms one median se apart, at most this many
 MAX_ATOMS = 400
+# array sizes are rounded up to these multiples, so data sets of one n share their compiled
+# code (every jitted function is specialized to its shapes): the default grid's atom count
+# (a slightly finer grid), and the window (padded with dead slots, logw = -inf)
+ATOM_BUCKET = 8
+WINDOW_BUCKET = 8
 
 
 # ---------------------------------------------------------------- the response
@@ -176,9 +181,10 @@ class NoisyResponse(NamedTuple):
 
     @classmethod
     def build(cls, yhat, se, atoms=None, n_atoms=None, reach=REACH,
-              max_window=MAX_WINDOW):
+              max_window=MAX_WINDOW, window_bucket=WINDOW_BUCKET):
         """The windows of `yhat` on `atoms` (default: `default_atoms`). A row with no
-        atom within `reach` se keeps its nearest atom."""
+        atom within `reach` se keeps its nearest atom. The window size is rounded up to a
+        multiple of `window_bucket` (dead slots, logw = -inf); 1 leaves it exact."""
         yhat = np.asarray(yhat, dtype=float)
         if yhat.ndim != 1:
             raise ValueError("yhat must be 1-D")
@@ -206,6 +212,7 @@ class NoisyResponse(NamedTuple):
             raise ValueError(
                 f"a row's window holds {M} atoms (more than max_window={max_window}): "
                 "space the atoms wider (about one median se apart) or raise max_window")
+        M = -(-M // window_bucket) * window_bucket
         j = lo[:, None] + np.arange(M)[None, :]
         valid = j < hi[:, None]
         u = atoms[np.minimum(j, K - 1)]
@@ -242,13 +249,14 @@ class NoisyResponse(NamedTuple):
 
 
 def default_atoms(yhat, se, n_atoms=None):
-    """Equally spaced atoms over the range of yhat, one median se apart (at most
-    `MAX_ATOMS`), or `n_atoms` of them: finer than the noise buys nothing (the latent y is
-    identified only to about se)."""
+    """Equally spaced atoms over the range of yhat, about one median se apart (the count
+    rounded up to a multiple of `ATOM_BUCKET`, at most `MAX_ATOMS`), or `n_atoms` of them:
+    finer than the noise buys nothing (the latent y is identified only to about se)."""
     a, b = float(np.min(yhat)), float(np.max(yhat))
     if n_atoms is None:
         step = float(np.median(se))
-        n_atoms = int(min(MAX_ATOMS, max(2, np.ceil((b - a) / step) + 1)))
+        n_atoms = int(max(2, np.ceil((b - a) / step) + 1))
+        n_atoms = min(MAX_ATOMS, -(-n_atoms // ATOM_BUCKET) * ATOM_BUCKET)
     return np.linspace(a, b, int(n_atoms))
 
 
@@ -317,6 +325,7 @@ def _posterior(logw, E):
     return jnp.exp(a - _logsumexp_rows(a)[:, None])
 
 
+@partial(jax.jit, static_argnames="cumulant")
 def _expect_sum(law, y, s, c, m, cumulant="logistic"):
     """`E [y eta - sum_r s_r A(eta + c_r)]` (n,) under the law, eta = m + o."""
     S, C = jnp.stack(s, axis=1), jnp.stack(c, axis=1)
@@ -438,27 +447,157 @@ _node_value_and_grad = jax.jit(jax.value_and_grad(_node_value, argnums=2),
                                static_argnames=("error",))
 
 
-def _node_h_step(data, fs, etas, ws, floor=1e-8):
-    """theta maximizing the collapsed objective on the offset law's nodes by L-BFGS-B
-    on (theta_0, increments >= floor), from the current theta; kept only if it rises.
-    K evaluations of the row `log sum_m w_m pi_m` per row and step, no spectrum."""
+def _normal_cell_derivs(a, b, l):
+    """d log pi / d(a, b) and the second derivatives for pi = Phi(b) - Phi(a), log pi = `l`
+    (the masked ends at +-inf give zero): with p = phi / pi, dl/db = p_b, dl/da = -p_a,
+    d2l/db2 = -b p_b - p_b^2, d2l/da2 = a p_a - p_a^2, d2l/da db = p_a p_b."""
+    lphi = lambda x: -0.5 * x * x - 0.5 * np.log(2.0 * np.pi)  # noqa: E731
+    fa, fb = jnp.isfinite(a), jnp.isfinite(b)
+    a0, b0 = jnp.where(fa, a, 0.0), jnp.where(fb, b, 0.0)
+    pa = jnp.where(fa, jnp.exp(lphi(a0) - l), 0.0)
+    pb = jnp.where(fb, jnp.exp(lphi(b0) - l), 0.0)
+    return -pa, pb, a0 * pa - pa * pa, pa * pb, -b0 * pb - pb * pb
+
+
+def _node_terms(error, fx, theta, etas, ws):
+    """The node objective `F = sum_ik w_ik g_ik`, g_ik = log sum_m w_im pi_m(eta_ik), its
+    gradient and its exact Hessian in theta. Cell m reads two cuts (lo, hi), so with
+    l_m = log pi_m and r_m the posterior over the cells, the row's Hessian is sum_m r_m
+    (dl_m dl_m' + d2 l_m), 2 x 2 blocks scattered onto the cuts, less G_ik G_ik' (G_ik =
+    dg_ik = sum_m r_m dl_m): one dense (n, K - 1) matrix per node, no autodiff over theta."""
+    n, M = fx.logw.shape
+    Kc = theta.shape[0]
+    h_lo, h_hi = _ends(fx, theta)
+    has_lo, has_hi = _masks(fx)
+    i_lo = fx.design.i_lo.reshape(n, M)
+    i_hi = fx.design.i_hi.reshape(n, M)
+    rows = jnp.broadcast_to(jnp.arange(n)[:, None], (n, M))
+    live = jnp.isfinite(fx.logw)
+
+    def one(eta, w):
+        def lp(a, b):
+            return _log_pi(error, a, b, has_lo, has_hi, eta)
+
+        def grads(a, b):  # cells are separable: the gradient of the sum is per cell
+            return jax.grad(lambda a, b: jnp.sum(lp(a, b)), argnums=(0, 1))(a, b)
+
+        l = lp(h_lo, h_hi)
+        if error == "normal":  # closed form: second-order autodiff through log_ndtr is slow
+            da, db, daa, dab, dbb = _normal_cell_derivs(h_lo - eta[:, None],
+                                                        h_hi - eta[:, None], l)
+            dba = dab
+        else:
+            (da, db), (daa, dba) = jax.jvp(grads, (h_lo, h_hi), (jnp.ones_like(h_lo),
+                                                                jnp.zeros_like(h_hi)))
+            _, (dab, dbb) = jax.jvp(grads, (h_lo, h_hi), (jnp.zeros_like(h_lo),
+                                                          jnp.ones_like(h_hi)))
+        ok = live & jnp.isfinite(l)
+        a = jnp.where(ok, fx.logw + l, -jnp.inf)
+        g = _logsumexp_rows(a)
+        r = jnp.where(ok, jnp.exp(a - g[:, None]), 0.0)
+        z = lambda x: jnp.where(ok, x, 0.0)  # noqa: E731
+        da, db = z(da) * has_lo, z(db) * has_hi
+        daa, dbb = z(daa) * has_lo, z(dbb) * has_hi
+        dab = z(0.5 * (dab + dba)) * has_lo * has_hi
+        G = (jnp.zeros((n, Kc)).at[rows, i_lo].add(r * da)
+             .at[rows, i_hi].add(r * db))
+        wr = w[:, None] * r
+        H = jnp.zeros((Kc, Kc))
+        H = H.at[i_lo, i_lo].add(wr * (da * da + daa))
+        H = H.at[i_hi, i_hi].add(wr * (db * db + dbb))
+        off = wr * (da * db + dab)
+        H = H.at[i_lo, i_hi].add(off).at[i_hi, i_lo].add(off)
+        H = H - (G * w[:, None]).T @ G
+        return jnp.sum(w * g), G.T @ w, H
+
+    F, grad, H = jax.vmap(one, in_axes=(1, 1))(etas, ws)
+    return jnp.sum(F), jnp.sum(grad, axis=0), jnp.sum(H, axis=0)
+
+
+@partial(jax.jit, static_argnames=("error", "max_iter"))
+def _node_newton(error, fx, gam, T, gaps, etas, ws, floor, tol, gtol, max_iter):
+    """gamma maximizing the node objective (`_node_terms`) at theta = T gamma by projected
+    Newton, each gamma_j with `gaps[j]` kept >= `floor`. Step h: T the cumulative sum and
+    gamma = (theta_0, gaps); spline h: T = B C, B the spline basis at the cuts, so the
+    coefficients increase. The step optimum is sparse (an NPMLE over the atoms: many cells
+    empty, their gaps on the floor), so a gamma_j on the floor whose gradient pushes it
+    down is held there and Newton runs on the rest (Bertsekas' projected Newton):
+    (lam I - H_free) d = grad_free, gamma <- max(gamma + d, floor), accepted when F rises
+    (lam / 4, down to a ridge of 1e-8 |H|), else lam x 8. Stops when the projected
+    gradient is below `gtol`, or the least-damped projected step predicts a gain below
+    `tol` (nats) or moves F by less than `tol` either way, or after `max_iter`
+    iterations. Returns (gamma, F, iterations)."""
+    P = gam.shape[0]
+    eye = jnp.eye(P)
+    # the least damping: an empty end cell's cut is a flat direction (H singular there)
+    _ridge = lambda H: 1e-8 * (1.0 + jnp.max(jnp.abs(H)))  # noqa: E731
+
+    def at(gam):
+        F, gt, Ht = _node_terms(error, fx, T @ gam, etas, ws)
+        return F, T.T @ gt, T.T @ Ht @ T
+
+    def step(gam, g, H, lam):
+        held = gaps & (gam <= floor) & (g < 0.0)  # the projection puts them at floor
+        free = ~held
+        A = jnp.where(free[:, None] & free[None, :], lam * eye - H, eye)
+        L = jnp.linalg.cholesky(A)
+        d = jax.scipy.linalg.cho_solve((L, True), jnp.where(free, g, 0.0))
+        pd = jnp.all(jnp.isfinite(d))
+        d = jnp.where(pd & free, d, 0.0)
+        gn = jnp.where(gaps, jnp.maximum(gam + d, floor), gam + d)
+        return gn, pd, 0.5 * jnp.dot(g, gn - gam), jnp.max(jnp.abs(jnp.where(free, g, 0.0)))
+
+    def trial(s, gn):
+        gam, F, g, H, lam, _, it = s
+        Fn, g2, H2 = at(gn)
+        up = jnp.isfinite(Fn) & (Fn >= F)
+        keep = lambda new, old: jnp.where(up, new, old)  # noqa: E731
+        # a least-damped step that moves F by less than tol either way: converged (roundoff
+        # at the optimum, or an empty cell's cut drifting along a flat direction)
+        done = (lam <= _ridge(H)) & (jnp.abs(Fn - F) < tol)
+        lam = jnp.where(up, jnp.maximum(lam / 4.0, _ridge(H)), 8.0 * lam)
+        return (keep(gn, gam), keep(Fn, F), keep(g2, g), keep(H2, H), lam,
+                done | (lam > 1e12), it + 1)
+
+    def body(s):
+        gam, F, g, H, lam, _, it = s
+        gn, pd, pred, pg = step(gam, g, H, lam)
+        # converged, no evaluation: the projected gradient is below gtol (first order: H can
+        # be slightly indefinite along a far cut's flat direction), or the least-damped
+        # step predicts less than tol
+        conv = (pg < gtol) | (pd & (lam <= _ridge(H)) & (pred < tol))
+        bad = ~pd  # not positive definite: damp more, nothing to evaluate
+        lam_bad = 8.0 * lam
+        return jax.lax.cond(
+            conv | bad,
+            lambda: (gam, F, g, H, jnp.where(bad, lam_bad, lam), conv | (lam_bad > 1e12),
+                     it + 1),
+            lambda: trial(s, gn))
+
+    F0, g0, H0 = at(gam)
+    s = (gam, F0, g0, H0, _ridge(H0), jnp.asarray(False), 0)
+    gam, F, _, _, _, _, it = jax.lax.while_loop(
+        lambda s: (s[6] < max_iter) & ~s[5], body, s)
+    return gam, F, it
+
+
+def _step_map(Kc):
+    """The step h's (T, gaps): theta = cumsum(gamma), gamma = (theta_0, gaps)."""
+    return jnp.tril(jnp.ones((Kc, Kc))), jnp.arange(Kc) > 0
+
+
+def _node_h_step(data, fs, etas, ws, floor=1e-8, tol=1e-9, gtol=1e-7):
+    """theta maximizing the collapsed objective on the offset law's nodes (`_node_newton`,
+    one compiled call), from the current theta; kept only if it rises. K evaluations of
+    the row `log sum_m w_m pi_m` per row and iteration, no spectrum."""
     fx = data.rows_at(fs)
-    th0 = np.asarray(fs.theta, dtype=float)
-    K = th0.size
-    gam0 = np.concatenate([[th0[0]], np.maximum(np.diff(th0), floor)])
-
-    def f(gam):
-        v, g = _node_value_and_grad(fs.error, fx, jnp.asarray(np.cumsum(gam)), etas, ws)
-        g = np.asarray(g, dtype=float)
-        return -float(v), -np.cumsum(g[::-1])[::-1]
-
-    v0, _ = f(gam0)
-    res = minimize(f, gam0, jac=True, method="L-BFGS-B",
-                   bounds=[(None, None)] + [(floor, None)] * (K - 1),
-                   options={"maxiter": fs.h_maxiter, "ftol": 1e-13, "gtol": 1e-7})
-    if not np.isfinite(res.fun) or res.fun > v0:
-        return th0, int(res.nit)
-    return np.cumsum(res.x), int(res.nit)
+    th0 = jnp.asarray(fs.theta, dtype=jnp.float64)
+    T, gaps = _step_map(th0.shape[0])
+    gap0 = jnp.diff(th0)  # a gap on the floor to roundoff is on it
+    gam0 = jnp.concatenate([th0[:1], jnp.where(gap0 <= floor * (1.0 + 1e-4), floor, gap0)])
+    gam, _, it = _node_newton(fs.error, fx, gam0, T, gaps, etas, ws, floor, tol, gtol,
+                              fs.h_maxiter)
+    return np.asarray(T @ gam), int(it)
 
 
 def _node_update_h(data, state, exact, polish, tol):

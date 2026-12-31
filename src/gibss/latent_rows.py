@@ -258,7 +258,12 @@ def collapsed_rows(data, theta):
     each pole, -1 at each root, a root past `ROOT_CUT` at its limit) and its eta-free constant log C (n,), fixed by matching
     `direct_loglik` at one eta per row (the mean of its finite poles). Differentiable in
     theta."""
-    sl = _fx(data).slots
+    return _collapsed_rows(_fx(data), jnp.asarray(theta))
+
+
+@jax.jit
+def _collapsed_rows(fx, theta):
+    sl = fx.slots
     theta = jnp.asarray(theta)
     fin = sl.eff & ~sl.neg & ~sl.pos
     xq = jnp.where(sl.neg, -jnp.inf, jnp.where(sl.pos, jnp.inf, theta[sl.cut]))
@@ -274,7 +279,7 @@ def collapsed_rows(data, theta):
     nf = jnp.maximum(jnp.sum(fin, axis=1), 1)
     eta0 = jnp.sum(jnp.where(fin, xq, 0.0), axis=1) / nf
     form = z * eta0 - jnp.sum(s * jax.nn.softplus(eta0[:, None] + cc), axis=1)
-    const = direct_loglik(data, theta, eta0) - form
+    const = direct_loglik(fx, theta, eta0) - form
     return (z, _cols(s), _cols(cc)), const
 
 

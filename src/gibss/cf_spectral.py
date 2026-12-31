@@ -775,7 +775,14 @@ def _scale_abs(base, y, n):
     if _is_spectrum(base):
         return jnp.broadcast_to(jnp.asarray(base.spectral_scale(y), dtype=jnp.float64), (n,))
     _, comps = _components(base, y, n)
-    return sum(jnp.abs(sr) for sr, _ in comps)
+    return _abs_total(tuple(sr for sr, _ in comps))
+
+
+@jax.jit
+def _abs_total(weights):
+    """`sum_r |s_r|` over a tuple of (n,) weights, one fused call (a collapsed noisy row has
+    ~2M of them: summed op by op, the dispatches cost more than the arithmetic)."""
+    return sum(jnp.abs(sr) for sr in weights)
 
 
 def _offset_extent(base, y, offset):
