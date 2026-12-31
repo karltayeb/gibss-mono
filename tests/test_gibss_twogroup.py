@@ -565,3 +565,30 @@ def test_a_block_with_a_vanishing_prior_is_inert():
     assert abs(st.family_state.intercept_value - ref.family_state.intercept_value) < 1e-5
     np.testing.assert_allclose(st.family_state.elbo_history, ref.family_state.elbo_history,
                                atol=1e-6)
+
+
+def test_ones_block_does_not_cycle_when_the_base_rate_is_weakly_identified():
+    """Near the everything-non-null boundary the block's undamped Newton step settles in a
+    2-cycle (0.3 off in the mean); the safeguarded one reaches the optimum of the same
+    objective that `estimate_intercept` finds by L-BFGS."""
+    from dataclasses import replace
+
+    from gibss.covariate_blocks import CovariateBlock
+
+    rng = np.random.default_rng(2)
+    n = 300
+    X = rng.normal(size=(n, 2))
+    z = rng.random(n) < 1.0 / (1.0 + np.exp(-2.5))
+    bhat = np.where(z, 3.0 * rng.normal(size=n), 0.0) + rng.normal(size=n)
+    data = TG.prep_data(X, bhat=bhat, se=np.ones(n))
+    st = TG.initialize_state(
+        data, response=Smoothed(TwoGroupMarginal(), CharFnSpectral(offset_law="point")),
+        family_state_kwargs={"covariate_blocks": (
+            CovariateBlock(np.ones((n, 1)), "ones", prior_variance=9.0),)})
+    fs = st.family_state
+    m0, v0, _ = TG.estimate_intercept(data, st)
+    b = replace(fs.covariate_blocks[0], mean=np.array([float(fs.intercept_value)]))
+    st = replace(st, family_state=replace(fs, intercept_value=0.0, intercept_var=0.0,
+                                          covariate_blocks=(b,)))
+    b = TG.update_covariate_blocks_step(data, st).family_state.covariate_blocks[0]
+    np.testing.assert_allclose([float(b.mean[0]), float(b.cov[0, 0])], [m0, v0], rtol=1e-4)

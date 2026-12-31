@@ -1339,29 +1339,72 @@ def _intercept_gaussian_solve(W, total_mean, aux_o, nodes, wts, inv_tau, m_init,
 
 @partial(jax.jit, static_argnames=("ref", "base", "n_iter", "tol"))
 def _spectral_factor_newton(W, total_mean, aux, inv_tau, m_init, ref, base, n_iter, tol):
-    """Gaussian-VI Newton for a factor q = N(m, V) over the dense design W, row i seeing
+    """Gaussian-VI ascent for a factor q = N(m, V) over the dense design W, row i seeing
     w_i' alpha ~ N(w_i' m, w_i' V w_i) next to the offset whose CF is `aux.phi`; the
-    per-row expectations come from `cf_spectral.row_terms`. V = (W' diag(E w) W +
-    diag(1/tau))^-1."""
-    def smoothed(m, V):
+    per-row expectations come from `cf_spectral.row_terms`.
+
+    With H = W' diag(E w) W + diag(1/tau) and P = V^-1, each step is `P <- (1 - rho) P +
+    rho H`, `m <- m + rho P^-1 grad`: a natural-gradient step on the ELBO, and at rho = 1
+    the Newton step with V = H^-1. The undamped step is not an ascent method: where the
+    factor is weakly identified, or the rows are not log-concave (the two-group and
+    collapsed noisy rows), it can settle in a 2-cycle around the optimum or reach an
+    indefinite H. So rho halves until P is positive definite and the ELBO does not fall,
+    and stays halved once the steps alternate in sign without shrinking. Stops when the
+    undamped step and H's relative distance from P are both below `tol`."""
+    def at(m, V):
         rv = jnp.sum((W @ V) * W, axis=1)
-        _, g, w = row_terms(ref, aux, total_mean + W @ m, rv, base)
-        return g, w
+        ll, g, w = row_terms(ref, aux, total_mean + W @ m, rv, base)
+        _, logdet = jnp.linalg.slogdet(V)
+        F = jnp.sum(ll) - 0.5 * (jnp.sum(jnp.diag(V) * inv_tau) + jnp.sum(m**2 * inv_tau)
+                                 - logdet)
+        return F, W.T @ g - inv_tau * m, _nuisance_hessian(W, w, inv_tau)
+
+    def trial(m, P, grad, H, rho):
+        Pn = (1.0 - rho) * P + rho * H
+        L = jnp.linalg.cholesky(Pn)  # nan when not positive definite
+        pd = jnp.all(jnp.isfinite(L))
+        Pn = jnp.where(pd, Pn, P)
+        V = jnp.linalg.inv(Pn)
+        V = 0.5 * (V + V.T)
+        mn = m + rho * _clip_step(W, V @ grad)
+        F, gn, Hn = at(mn, V)
+        ok = pd & jnp.isfinite(F) & jnp.all(jnp.isfinite(Hn)) & jnp.all(jnp.isfinite(gn))
+        return mn, Pn, V, jnp.where(ok, F, -jnp.inf), gn, Hn
 
     def body(s):
-        m, V, _, it = s
-        g, w = smoothed(m, V)
-        H = _nuisance_hessian(W, w, inv_tau)
-        step = _clip_step(W, jnp.linalg.solve(H, W.T @ g - inv_tau * m))
-        return m + step, jnp.linalg.inv(H), jnp.max(jnp.abs(step)), it + 1
+        m, P, V, F, grad, H, rho, prev, _, it = s
+        floor = F - 1e-12 * (1.0 + jnp.abs(F))  # roundoff in the ELBO is not a descent
 
-    d = W.shape[1]
-    _, w0 = smoothed(m_init, jnp.zeros((d, d)))
-    V0 = jnp.linalg.inv(_nuisance_hessian(W, w0, inv_tau))
-    m, V, _, _ = jax.lax.while_loop(
-        lambda s: (s[3] < n_iter) & (s[2] > tol), body, (m_init, V0, jnp.inf, 0)
-    )
-    return m, V
+        def halve(c):
+            r = 0.5 * c[0]
+            return r, trial(m, P, grad, H, r), c[2] + 1
+
+        r, new, _ = jax.lax.while_loop(lambda c: (c[1][3] < floor) & (c[2] < 30), halve,
+                                       (rho, trial(m, P, grad, H, rho), 0))
+        up = new[3] >= floor
+        mn, Pn, Vn, Fn, gn, Hn = jax.tree_util.tree_map(
+            lambda a, b: jnp.where(up, a, b), new, (m, P, V, F, grad, H))
+        move = W @ (mn - m)
+        # alternating steps that do not shrink: the 2-cycle, damped from here on
+        cyc = (jnp.sum(move * prev) < 0.0) & (jnp.sum(move**2) > 0.25 * jnp.sum(prev**2))
+        # a step cut short by the ELBO alone may lengthen again
+        rho = jnp.where(cyc, 0.5 * rho, jnp.where(r < rho, jnp.minimum(2.0 * r, rho), rho))
+        gap = jnp.maximum(jnp.max(jnp.abs(Vn @ gn)),
+                          jnp.max(jnp.abs(Hn - Pn)) / jnp.max(jnp.abs(Pn)))
+        # no step length ascends: as far as the ELBO's roundoff lets the search go
+        return mn, Pn, Vn, Fn, gn, Hn, rho, move, jnp.where(up, gap, 0.0), it + 1
+
+    rv0 = jnp.zeros(W.shape[0])
+    _, _, w0 = row_terms(ref, aux, total_mean + W @ m_init, rv0, base)
+    P0 = _nuisance_hessian(W, jnp.abs(w0), inv_tau)  # |w|: positive definite for any row
+    V0 = jnp.linalg.inv(P0)
+    V0 = 0.5 * (V0 + V0.T)
+    F0, g0, H0 = at(m_init, V0)
+    out = jax.lax.while_loop(
+        lambda s: (s[9] < n_iter) & (s[8] > tol), body,
+        (m_init, P0, V0, F0, g0, H0, jnp.asarray(1.0, dtype=W.dtype), rv0,
+         jnp.asarray(jnp.inf, dtype=W.dtype), 0))
+    return out[0], out[2]
 
 
 def _spectral_factor(data, state, W, inv_tau, m_init, total_mean, offset_var, y=None):
@@ -1394,7 +1437,7 @@ def _spectral_factor(data, state, W, inv_tau, m_init, total_mean, offset_var, y=
             ntau=ntau,
         )
         ref = sm.ref_for(base)
-        m, V = _spectral_factor_newton(W, total_mean, aux, inv_tau, m, ref, base, 50, 1e-8)
+        m, V = _spectral_factor_newton(W, total_mean, aux, inv_tau, m, ref, base, 100, 1e-8)
         rv = jnp.sum((W @ V) * W, axis=1)
         err = row_terms_error(ref, aux, total_mean + W @ m, rv, base)
         ntau_now = aux.tau.shape[0]
