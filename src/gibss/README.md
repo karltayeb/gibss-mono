@@ -309,6 +309,25 @@ inflates the evidence of the effects it keeps, narrows their posteriors and drop
 ones once se is not small next to the error scale; see `notes/noisy transformation em vs
 collapsed.md`.
 
+Any weights can stand in for the Gaussian noise. `fit_latent_ordinal_susie(X, logw)` takes
+`logw` (n, M), the log density of each row's data under each of M ordered groups, and sums
+the group out (the rows are in [`latent_rows.py`](./latent_rows.py)):
+
+```python
+from gibss import fit_latent_ordinal_susie
+from gibss.covariate_blocks import CovariateBlock
+
+logw = np.stack([log_f0, log_f1, log_f2], axis=1)  # any densities, null in the middle say
+state = fit_latent_ordinal_susie(X, logw)          # cuts estimated
+state = fit_latent_ordinal_susie(                  # the two-group model at fixed f0, f1
+    X, logw[:, :2], theta=[0.0], estimate_h=False,
+    covariate_blocks=[CovariateBlock(np.ones((n, 1)), "intercept", prior_variance=9.0)])
+```
+
+The logistic root form needs each row's weights unimodal across the groups (always true for
+two groups); other rows go to `method="windowed"`. To re-estimate the densities during the
+fit, add a step to `default_schedule()` that returns `with_logw(data, state, new_logw)`.
+
 ## Family-state customization
 
 Use `family_state_kwargs` to override family-specific initialization defaults such as:

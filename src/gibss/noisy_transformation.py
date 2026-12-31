@@ -50,6 +50,9 @@ Two fits of the same model:
     and polishes it if the rule's error shows. (EM on the nodes, r per node, converges
     to the same h but linearly: ~500 rounds at se ~ 1.)
 
+`fit_latent_ordinal_susie` is the same model with any weights w_im in place of the
+Gaussian ones (the rows live in `latent_rows`).
+
 Both fits share the effects (the spectral CF kernel, or the Gaussian-VI kernel for the
 normal law), the covariate blocks and the offset laws with `transformation`. Under the
 mixture law each step of a sweep (effects, blocks, h, r) is a coordinate ascent on that
@@ -85,10 +88,25 @@ from .engine import (
     subtract_message_index_step,
     to_numpy_state_step,
 )
+from .latent_rows import (
+    NoisyWindowedRows,
+    _cols,
+    _ends,
+    _log_pi,
+    _logsumexp_rows,
+    _masks,
+    _noisy_rows,
+    _roots,  # noqa: F401  (read by the tests)
+    _slots,
+    collapsed_rows,
+    direct_loglik,
+    latent_rows,
+    noisy_params,
+    pseudo_rows,
+    unimodal,
+)
 from .linear import _empty_effect
-from .mellin import cloglog_cumulant
 from .monotone_spline import (
-    StepDesign,
     StepTransformation,
     elementwise_terms,
     maximize_h,
@@ -99,23 +117,25 @@ from .response import (
     HazardSumRows,
     Smoothed,
     SoftplusSumRows,
-    log1mexp,
 )
 from .offset_rule import offset_rule
-from .windowed_rows import WindowedRows
 
 __all__ = [
     "METHODS",
     "NoisyData",
     "NoisyFamilyState",
     "NoisyResponse",
+    "NoisyWindowedRows",
+    "cell_posterior",
     "collapsed_rows",
     "compute_elbo",
     "direct_loglik",
     "em_rows",
+    "fit_latent_ordinal_susie",
     "fit_noisy_transformation_susie",
     "initialize_state",
     "prep_data",
+    "with_logw",
 ]
 
 METHODS = ("em", "collapsed", "windowed")
@@ -138,8 +158,6 @@ REACH = 7.0
 MAX_WINDOW = 64
 # the default grid: atoms one median se apart, at most this many
 MAX_ATOMS = 400
-# the finite bracket of the outer roots, past the outermost pole
-_OUTER = 100.0
 
 
 # ---------------------------------------------------------------- the response
@@ -194,9 +212,24 @@ class NoisyResponse(NamedTuple):
         logw = np.where(valid, norm.logpdf(yhat[:, None], u, se[:, None]), -np.inf)
         return cls(yhat, se, atoms, lo.astype(np.int64), logw)
 
+    @classmethod
+    def from_logw(cls, logw):
+        """K = M ordered groups with any log weights `logw` (n, M), `logw_im = log p(data_i
+        | z_i = m)` up to a constant per row: no yhat, se or window (the atoms are the
+        group labels 0..M - 1)."""
+        logw = np.array(logw, dtype=float)
+        if logw.ndim != 2 or logw.shape[1] < 2:
+            raise ValueError("logw must be (n, M) with at least two groups")
+        if np.any(np.isnan(logw)) or np.any(logw == np.inf):
+            raise ValueError("logw must not contain nan or +inf")
+        if not np.all(np.isfinite(logw).any(axis=1)):
+            raise ValueError("every row of logw needs a finite entry")
+        n, M = logw.shape
+        return cls(None, None, np.arange(M, dtype=float), np.zeros(n, dtype=np.int64), logw)
+
     @property
     def n(self):
-        return self.yhat.shape[0]
+        return self.logw.shape[0]
 
     @property
     def window(self):
@@ -229,83 +262,19 @@ class NoisyData(TM.TransformationData):
 
     noisy: Any = None
     window: int = 0
-    collapsed: Any = None  # `_Slots`, logistic law only
+    fixed: Any = None  # `latent_rows.LatentRows` at the response's own weights
 
-    @property
-    def fixed(self):
-        """The arrays the rows are built from, as a pytree (`_Fixed`) for jitted code."""
-        return _Fixed(self.design, jnp.asarray(self.noisy.logw), self.collapsed)
+    def rows_at(self, fs):
+        """The `LatentRows` at the state's weights (`with_logw`), else the data's own."""
+        if getattr(fs, "logw", None) is None:
+            return self.fixed
+        return self.fixed._replace(logw=jnp.asarray(fs.logw), slots=fs.slots)
 
-    def windowed_params(self, error, theta):
-        """The windowed noisy rows' params at theta (`NoisyWindowedRows`)."""
-        return noisy_params(error, *_ends(self, theta), jnp.asarray(self.noisy.logw),
-                            *_masks(self))
-
-
-class _Fixed(NamedTuple):
-    design: Any  # the pseudo-rows' StepDesign
-    logw: Any  # (n, M)
-    slots: Any  # `_Slots` or None
-
-
-class _Slots(NamedTuple):
-    """The collapsed rows' fixed structure (it depends on the weights only). Per row, the
-    cut slots q = 0..M (cut index j0 - 1 + q), compacted to the ones with a nonzero
-    coefficient c_q = w_{q-1} - w_q (the poles of p): `cut` the cut index (clipped),
-    `neg` / `pos` for the cuts at -inf (below the first atom) / +inf (past the last),
-    `eff` for a real slot, `c` the coefficient (w scaled to max 1), `pairs` (n, M) for an
-    adjacent pair of real slots with coefficients of one sign (a root between), `z` 1 when
-    no slot is at -inf (a root at u = 0)."""
-
-    cut: Any
-    neg: Any
-    pos: Any
-    eff: Any
-    c: Any
-    kappa: Any
-    pairs: Any
-    z: Any
-
-
-def _slots(noisy):
-    n, M = noisy.logw.shape
-    K = noisy.atoms.size
-    lw = noisy.logw
-    w = np.exp(lw - np.max(lw, axis=1, keepdims=True))
-    w = np.where(np.isfinite(lw), w, 0.0)
-    wp = np.concatenate([np.zeros((n, 1)), w, np.zeros((n, 1))], axis=1)
-    c = wp[:, :-1] - wp[:, 1:]  # (n, M + 1), slot q: w_{q-1} - w_q
-    k = noisy.j0[:, None] - 1 + np.arange(M + 1)[None, :]
-    eff = c != 0.0
-    order = np.argsort(~eff, axis=1, kind="stable")  # real slots first, in order
-    take = lambda a: np.take_along_axis(a, order, axis=1)  # noqa: E731
-    c, k, eff = take(c), take(k), take(eff)
-    neg, pos = eff & (k < 0), eff & (k > K - 2)
-    kappa = np.sum(np.where(pos, c, 0.0), axis=1)
-    pairs = eff[:, :-1] & eff[:, 1:] & (c[:, :-1] * c[:, 1:] > 0.0)
-    n_eff = eff.sum(axis=1)
-    if np.any(pairs.sum(axis=1) != n_eff - 2):
-        raise ValueError("the row weights are not unimodal across the atoms (complex roots)")
-    z = (~neg.any(axis=1)).astype(float)
-    j = jnp.asarray
-    return _Slots(j(np.clip(k, 0, K - 2)), j(neg), j(pos), j(eff), j(np.where(eff, c, 0.0)),
-                  j(kappa), j(pairs), j(z))
-
-
-def _pseudo_design(noisy):
-    """The step design of the (n M) pseudo-rows: row (i, m) is atom j = j0_i + m, the
-    interval (theta_{j-1}, theta_j], open below for j = 0 and above for j = K - 1. Slots past
-    the window read the last atom (their weight is 0)."""
-    n, M = noisy.logw.shape
-    K = noisy.atoms.size
-    j = np.minimum(noisy.j0[:, None] + np.arange(M)[None, :], K - 1)
-    has_lo = (j >= 1).astype(float)
-    has_hi = (j <= K - 2).astype(float)
-    i_lo = np.maximum(j - 1, 0)
-    i_hi = np.minimum(j, K - 2)
-    a = jnp.asarray
-    return StepDesign(a(i_lo.ravel()), a(i_hi.ravel()), a(np.zeros(n * M)),
-                      a(has_lo.ravel()), a(has_hi.ravel()))
+    def windowed_params(self, error, theta, fs=None):
+        """The windowed noisy rows' params at theta (`NoisyWindowedRows`), at the weights
+        of the family state `fs` when given."""
+        fx = self.fixed if fs is None else self.rows_at(fs)
+        return noisy_params(error, *_ends(fx, theta), fx.logw, *_masks(fx))
 
 
 def prep_data(X, noisy, error, center=None):
@@ -314,53 +283,14 @@ def prep_data(X, noisy, error, center=None):
     Xk = -X if error == "gumbel_min" else X
     ld = glm.prep_data(Xk, jnp.zeros(noisy.n), center=center)
     tr = StepTransformation(noisy.cuts)
+    root_form = error == "logistic" and bool(np.all(unimodal(noisy.logw)))
+    fx = latent_rows(noisy.logw, noisy.j0, noisy.atoms.size, slots=root_form)
     return NoisyData(
         X=ld.X, y=ld.y, obs_variance=ld.obs_variance, column_center=ld.column_center,
-        transformation=tr, design=_pseudo_design(noisy), noisy=noisy,
-        window=noisy.window, collapsed=_slots(noisy) if error == "logistic" else None)
-
-
-def _fx(data):
-    return data.fixed if isinstance(data, NoisyData) else data
-
-
-def _masks(data):
-    fx = _fx(data)
-    n, M = fx.logw.shape
-    return fx.design.has_lo.reshape(n, M), fx.design.has_hi.reshape(n, M)
-
-
-def _ends(data, theta):
-    fx = _fx(data)
-    n, M = fx.logw.shape
-    h_lo, h_hi = fx.design.ends(jnp.asarray(theta))
-    return h_lo.reshape(n, M), h_hi.reshape(n, M)
+        transformation=tr, design=fx.design, noisy=noisy, window=noisy.window, fixed=fx)
 
 
 # ---------------------------------------------------------------- the pseudo-rows
-
-
-@partial(jax.jit, static_argnums=0)
-def pseudo_rows(error, h_lo, h_hi, m, law, has_lo, has_hi):
-    """`E log pi_j(eta_i)` (n, M) for each row's window atoms, eta_i = m_i + o_i under the
-    `transformation.HLaw` `law` (`transformation.expected_rows` per window slot)."""
-    zero = jnp.zeros(m.shape)
-
-    def one(a, b, lo, hi):
-        return TM.expected_rows(error, a, b, m, law, zero, lo, hi)
-
-    return jax.vmap(one, in_axes=(1, 1, 1, 1), out_axes=1)(h_lo, h_hi, has_lo, has_hi)
-
-
-def _cols(a):
-    return tuple(a[:, k] for k in range(a.shape[1]))
-
-
-def _logsumexp_rows(a):
-    top = jnp.max(a, axis=1)
-    safe = jnp.where(jnp.isfinite(top), top, 0.0)
-    s = jnp.sum(jnp.exp(a - safe[:, None]), axis=1)
-    return jnp.where(jnp.isfinite(top), safe + jnp.log(s), -jnp.inf)
 
 
 def em_rows(error, h_lo, h_hi, has_lo, has_hi, r):
@@ -387,97 +317,6 @@ def _posterior(logw, E):
     return jnp.exp(a - _logsumexp_rows(a)[:, None])
 
 
-# ---------------------------------------------------------------- the collapsed rows
-
-
-@jax.custom_jvp
-def _roots(x, c, kappa, pairs, fin):
-    """The roots of g(t) = kappa + sum_q c_q / (1 - e^{t - x_q}) (the finite poles x_q,
-    `fin`), one between each adjacent pair of slots in `pairs` (n, Q - 1), by bisection:
-    just right of pole q, g has the sign of -c_q, just left of pole q + 1 that of
-    c_{q + 1}; the outer intervals (a pole at -inf or +inf) are bracketed `_OUTER` past
-    the finite pole. 0 where `pairs` is False."""
-    lo, hi = x[:, :-1], x[:, 1:]
-    lo = jnp.where(jnp.isfinite(lo), lo, hi - _OUTER)
-    hi = jnp.where(jnp.isfinite(hi), hi, lo + _OUTER)
-    ok = pairs & jnp.isfinite(lo) & jnp.isfinite(hi)
-    lo, hi = jnp.where(ok, lo, 0.0), jnp.where(ok, hi, 1.0)
-    s_lo = -jnp.sign(c[:, :-1])
-    xf = jnp.where(fin, x, 0.0)
-    cf = jnp.where(fin, c, 0.0)
-
-    def g(t):  # (n, R)
-        d = t[:, :, None] - xf[:, None, :]
-        term = jnp.where(fin[:, None, :], -cf[:, None, :] / jnp.expm1(d), 0.0)
-        return kappa[:, None] + jnp.sum(term, axis=2)
-
-    def body(_, b):
-        a, e = b
-        mid = 0.5 * (a + e)
-        same = jnp.sign(g(mid)) == s_lo
-        return jnp.where(same, mid, a), jnp.where(same, e, mid)
-
-    a, e = jax.lax.fori_loop(0, 110, body, (lo, hi))
-    return jnp.where(ok, 0.5 * (a + e), 0.0)
-
-
-@_roots.defjvp
-def _roots_jvp(primals, tangents):
-    """Implicit derivative in the poles: g(t_r; x) = 0 gives dt_r = sum_q a_rq dx_q /
-    sum_q a_rq, a_rq = c_q e^{d} / (1 - e^{d})^2 = c_q / (4 sinh^2(d / 2)), d = t_r - x_q
-    (the other arguments are constants of the fit)."""
-    x, c, kappa, pairs, fin = primals
-    dx = tangents[0]
-    t = _roots(x, c, kappa, pairs, fin)
-    d = t[:, :, None] - jnp.where(fin, x, 0.0)[:, None, :]
-    use = fin[:, None, :] & pairs[:, :, None]
-    sh = jnp.sinh(0.5 * jnp.where(use, d, 1.0))
-    # a root on its pole to roundoff (an atom of weight ~1e-10) moves with that pole: floor
-    # |sinh| so its weight is finite and dominant instead of inf / inf
-    sh = jnp.where(jnp.abs(sh) < 1e-150, 1e-150, sh)
-    a = jnp.where(use, c[:, None, :] / (4.0 * sh * sh), 0.0)
-    den = jnp.sum(a, axis=2)
-    W = a / jnp.where(den != 0.0, den, 1.0)[:, :, None]
-    dt = jnp.einsum("nrq,nq->nr", W, jnp.where(fin, dx, 0.0))
-    return t, jnp.where(pairs, dt, 0.0)
-
-
-def _log_pi(error, h_lo, h_hi, has_lo, has_hi, eta):
-    """log pi_m(eta) (n, M) at a point eta (n,) (`transformation.expected_rows` at sd 0)."""
-    law = TM.HLaw(offset=TM._point_law(), log_kappa=jnp.zeros(eta.shape))
-    return pseudo_rows(error, h_lo, h_hi, eta, law, has_lo, has_hi)
-
-
-def direct_loglik(data, theta, eta, error="logistic"):
-    """`log p(yhat_i | eta_i) = log sum_m w_im pi_m(eta_i)` (n,) directly (any law, in
-    the kernel's frame for Gumbel-min): the reference the collapsed rows reproduce."""
-    h_lo, h_hi = _ends(data, theta)
-    has_lo, has_hi = _masks(data)
-    lp = _log_pi(error, h_lo, h_hi, has_lo, has_hi, jnp.asarray(eta, dtype=float))
-    logw = _fx(data).logw
-    a = jnp.where(jnp.isfinite(logw), logw + lp, -jnp.inf)
-    return _logsumexp_rows(a)
-
-
-def collapsed_rows(data, theta):
-    """`(aux, const)`: the collapsed logistic row as `SoftplusSumRows` aux (y = z; +1 at
-    each pole, -1 at each root) and its eta-free constant log C (n,), fixed by matching
-    `direct_loglik` at one eta per row (the mean of its finite poles). Differentiable in
-    theta."""
-    sl = _fx(data).slots
-    theta = jnp.asarray(theta)
-    fin = sl.eff & ~sl.neg & ~sl.pos
-    xq = jnp.where(sl.neg, -jnp.inf, jnp.where(sl.pos, jnp.inf, theta[sl.cut]))
-    t = _roots(xq, sl.c, sl.kappa, sl.pairs, fin)
-    s = jnp.concatenate([fin.astype(theta.dtype), -sl.pairs.astype(theta.dtype)], axis=1)
-    cc = jnp.concatenate([jnp.where(fin, -xq, 0.0), jnp.where(sl.pairs, -t, 0.0)], axis=1)
-    nf = jnp.maximum(jnp.sum(fin, axis=1), 1)
-    eta0 = jnp.sum(jnp.where(fin, xq, 0.0), axis=1) / nf
-    form = sl.z * eta0 - jnp.sum(s * jax.nn.softplus(eta0[:, None] + cc), axis=1)
-    const = direct_loglik(data, theta, eta0) - form
-    return (sl.z, _cols(s), _cols(cc)), const
-
-
 def _expect_sum(law, y, s, c, m, cumulant="logistic"):
     """`E [y eta - sum_r s_r A(eta + c_r)]` (n,) under the law, eta = m + o."""
     S, C = jnp.stack(s, axis=1), jnp.stack(c, axis=1)
@@ -497,109 +336,7 @@ def _collapsed_value(fx, theta, m, law):
 _collapsed_value_and_grad = jax.jit(jax.value_and_grad(_collapsed_value, 1))
 
 
-# ---------------------------------------------------------------- the windowed rows
-
-
-def noisy_params(error, h_lo, h_hi, logw, has_lo, has_hi):
-    """The windowed noisy rows' params (`NoisyWindowedRows`), each leaf (n,): the window's
-    log weights (M), then each slot's cell params in the kernel's frame
-    (`transformation.windowed_params` of the cell's interval, M times)."""
-    zero = jnp.zeros_like(h_lo)
-    cells = TM.windowed_params(error, h_lo, h_hi, zero, has_lo, has_hi)  # leaves (n, M)
-    M = logw.shape[1]
-    return _cols(logw) + tuple(leaf[:, m] for m in range(M) for leaf in cells)
-
-
-@dataclass(frozen=True)
-class NoisyWindowedRows(WindowedRows):
-    """The collapsed noisy row `log sum_m w_m pi_m(eta)` over a window of M cells under
-    `error`, as windowed rows (`windowed_rows`). params = `noisy_params`. Under the Gumbel
-    laws the row's exposure term is its smallest live cell rate (the cell that dominates
-    as eta grows), and each cell keeps only its rate past it, `e^{eta + log w_m} (1 -
-    e^{lr - log w_m})`, so the windowed remainder never carries the e^eta growth; no
-    exposure term when a live cell has no rate (the window holds the open top cell)."""
-
-    error: str = "logistic"
-    M: int = 1
-    # a Gumbel row's cell handovers keep spectrum to Tmax: tapered (`WindowedRows.taper`)
-    taper_from = 0.75
-
-    def _split(self, params):
-        """(log w, cell params): each (..., M), the cells on a trailing axis, so a cell's
-        terms trace once whatever M."""
-        M = self.M
-        lw, rest = params[:M], params[M:]
-        P = len(rest) // M
-        stack = lambda leaves: jnp.stack(jnp.broadcast_arrays(*leaves), axis=-1)  # noqa: E731
-        return stack(lw), tuple(stack(rest[k::P]) for k in range(P))
-
-    def _gumbel(self):
-        return self.error in ("gumbel_min", "gumbel_max")
-
-    def log_rate(self, params):
-        if not self._gumbel():
-            return None
-        lw, cells = self._split(params)
-        live = jnp.isfinite(lw)
-        logr = cells[3]
-        lr = jnp.min(jnp.where(live, logr, jnp.inf), axis=-1)
-        norate = jnp.any(live & ~jnp.isfinite(logr), axis=-1)
-        return jnp.where(norate, -jnp.inf, lr)
-
-    def _cells(self, params, z):
-        """Per cell (..., M): live, log w, and the cell's (l, l', l'') in z, closed form
-        (the Gumbel cells net of the row's exposure term)."""
-        lw, cells = self._split(params)
-        z = jnp.asarray(z)[..., None]
-        live = jnp.isfinite(lw)
-        if self._gumbel():
-            y, s, c, logr, const = cells
-            lr = self.log_rate(params)[..., None]
-            split = jnp.isfinite(lr)
-            G0, G1, G2 = cloglog_cumulant(z + c)
-            has = live & jnp.isfinite(logr)
-            # the rate past the row's exposure: all of it with no exposure term, none on
-            # the dominant cell, else e^{logr} (1 - e^{lr - logr})
-            gap = jnp.where(has & split, logr - lr, 1.0)
-            past = has & (~split | (gap > 0.0))
-            lrem = (jnp.where(has, logr, 0.0)
-                    + jnp.where(split, log1mexp(jnp.where(gap > 0.0, gap, 1.0)), 0.0))
-            rate = jnp.where(past, jnp.exp(jnp.where(past, z + lrem, 0.0)), 0.0)
-            ell = (y * z - s * G0 + const - rate, y - s * G1 - rate, -s * G2 - rate)
-        else:
-            ell = TM._windowed_row(self.error, self.window).derivs(cells, z)
-        return live, lw, ell
-
-    def derivs(self, params, z):
-        """`(g, g', g'')` closed form from the cells': g = logsumexp(log w + l), g' =
-        sum r l', g'' = sum r (l'' + l'^2) - g'^2, r the posterior over the cells."""
-        live, lw, (l0, l1, l2) = self._cells(params, z)
-        terms = jnp.where(live, jnp.where(live, lw, 0.0) + l0, -jnp.inf)
-        g = jax.scipy.special.logsumexp(terms, axis=-1)
-        # a cell of zero width (tied cuts) has l = -inf and l' = 0 / 0: weight 0
-        ok = live & jnp.isfinite(l0)
-        r = jnp.where(ok, jnp.exp(terms - g[..., None]), 0.0)
-        l1 = jnp.where(ok, l1, 0.0)
-        g1 = jnp.sum(r * l1, axis=-1)
-        g2 = jnp.sum(r * (jnp.where(ok, l2, 0.0) + l1 * l1), axis=-1) - g1 * g1
-        return g, g1, g2
-
-    def loglik(self, params, z):
-        live, lw, (l0, _, _) = self._cells(params, z)
-        terms = jnp.where(live, jnp.where(live, lw, 0.0) + l0, -jnp.inf)
-        return jax.scipy.special.logsumexp(terms, axis=-1)
-
-
-def _noisy_rows(error, window, M):
-    return NoisyWindowedRows(window, error=error, M=M)
-
-
-def _cell_logpi(error, h_lo, h_hi, has_lo, has_hi, eta):
-    """log pi_m(eta_i) (n, M), each cell whole (the Gumbel rates included)."""
-    zero = jnp.zeros_like(h_lo)
-    params = TM.windowed_params(error, h_lo, h_hi, zero, has_lo, has_hi)
-    base = TM._windowed_row(error, TM.DEFAULT_WINDOW)
-    return base.terms(eta[:, None] + zero, (params,))[0]
+# ---------------------------------------------------------------- the exact h objective
 
 
 def _pad_rows(a, k):
@@ -633,15 +370,16 @@ def windowed_value(data, fs, theta, m, law):
     """Per row `E log p(yhat_i | eta_i)` (n,) exactly under `law` (a `WindowLaw` HLaw),
     the windowed rows at theta."""
     return TM.windowed_rows_expectation(fs.response.base,
-                                        data.windowed_params(fs.error, theta), m, law)
+                                        data.windowed_params(fs.error, theta, fs), m, law)
 
 
 def _windowed_value_grad(data, fs, theta, m, law):
     """`sum_i E log p(yhat_i | eta_i)` exactly under `law` and its gradient in theta: by
     autodiff in row chunks of `H_CHUNK` (the tape of one chunk at a time)."""
     n = data.noisy.n
-    has_lo, has_hi = _masks(data)
-    logw = jnp.asarray(data.noisy.logw)
+    fx = data.rows_at(fs)
+    has_lo, has_hi = _masks(fx)
+    logw = fx.logw
     row = fs.response.base
     theta = jnp.asarray(theta)
     (h_lo, h_hi), back = jax.vjp(lambda th: _ends(data, th), theta)
@@ -704,7 +442,7 @@ def _node_h_step(data, fs, etas, ws, floor=1e-8):
     """theta maximizing the collapsed objective on the offset law's nodes by L-BFGS-B
     on (theta_0, increments >= floor), from the current theta; kept only if it rises.
     K evaluations of the row `log sum_m w_m pi_m` per row and step, no spectrum."""
-    fx = data.fixed
+    fx = data.rows_at(fs)
     th0 = np.asarray(fs.theta, dtype=float)
     K = th0.size
     gam0 = np.concatenate([[th0[0]], np.maximum(np.diff(th0), floor)])
@@ -759,7 +497,7 @@ def _collapsed_update_h(data, state, m, law, tol=1e-6):
     fs = state.family_state
 
     def exact(th):
-        return float(_collapsed_value(data.fixed, jnp.asarray(th), m, law))
+        return float(_collapsed_value(data.rows_at(fs), jnp.asarray(th), m, law))
 
     def polish(th):
         return _collapsed_h_step(data, replace(fs, theta=jnp.asarray(th)), m, law)
@@ -802,6 +540,10 @@ class NoisyFamilyState(TM.TransformationFamilyState):
     init_rounds: int = 300
     # the approximate laws' stop also wants q(z) still (max |dr|)
     r_tolerance: float = 1e-4
+    # the rows' log weights when they move with the fit (`with_logw`), and the logistic root
+    # form's structure at them; None: the data's own
+    logw: Any = None
+    slots: Any = None
     # the collapsed and windowed h-steps' L-BFGS-B iterations (the cuts past the data
     # are flat directions, which L-BFGS-B creeps along)
     h_maxiter: int = 500
@@ -833,12 +575,46 @@ def _with(fs, data, theta, r=None):
     if fs.method == "windowed":
         return TM._with_h(fs, data, theta)
     if fs.method == "collapsed":
-        rows, _ = collapsed_rows(data, theta)
+        rows, _ = collapsed_rows(data.rows_at(fs), theta)
         return replace(fs, theta=theta, rows=rows)
     r = fs.r if r is None else r
     h_lo, h_hi = _ends(data, theta)
     has_lo, has_hi = _masks(data)
     return replace(fs, theta=theta, r=r, rows=em_rows(fs.error, h_lo, h_hi, has_lo, has_hi, r))
+
+
+def with_logw(data, state, logw):
+    """`state` at new log weights `logw` (n, M), the kernel rows rebuilt: what a step that
+    re-estimates the groups' densities returns (a fit never replaces `data`). The effects
+    and h stay; EM's q(z) is refreshed. Under method="collapsed" every row must stay
+    unimodal across the groups (always true at M = 2)."""
+    logw = np.asarray(logw, dtype=float)
+    if logw.shape != data.noisy.logw.shape:
+        raise ValueError(f"logw must be {data.noisy.logw.shape}; got {logw.shape}")
+    fs = state.family_state
+    slots = _slots(logw, data.noisy.j0, data.noisy.atoms.size) if fs.method == "collapsed" else None
+    fs = replace(fs, logw=jnp.asarray(logw), slots=slots)
+    if fs.method == "em":
+        r = _em_r(data, fs, fs.theta, TM._z(state), TM.h_law(data, state))
+        return replace(state, family_state=_with(fs, data, fs.theta, r))
+    fs = _with(fs, data, fs.theta)
+    if fs.method == "windowed":
+        fs = TM._fit_tmax(data, fs, TM._z(state), glm._offset_var(state, True))
+    return replace(state, family_state=fs)
+
+
+def cell_posterior(data, state, K=H_NODES):
+    """`E_q P(z_i = m | data_i, eta_i)` (n, M) with z summed out, under the fit's offset law
+    on its K-node rule (`offset_nodes`): the weights of an EM step on the groups' densities
+    (at M = 2 the second column is the two-group `compute_Ez`)."""
+    fs = state.family_state
+    fx = data.rows_at(fs)
+    h_lo, h_hi = _ends(fx, fs.theta)
+    has_lo, has_hi = _masks(fx)
+    etas, ws = offset_nodes(data, state, K)
+    return sum(ws[:, k:k + 1] * _posterior(
+        fx.logw, _log_pi(fs.error, h_lo, h_hi, has_lo, has_hi, etas[:, k]))
+        for k in range(etas.shape[1]))
 
 
 # ---------------------------------------------------------------- the h-step
@@ -871,13 +647,13 @@ def _em_r(data, fs, theta, m, law):
     h_lo, h_hi = _ends(data, theta)
     has_lo, has_hi = _masks(data)
     E = pseudo_rows(fs.error, h_lo, h_hi, m, law, has_lo, has_hi)
-    return _posterior(jnp.asarray(data.noisy.logw), E)
+    return _posterior(data.rows_at(fs).logw, E)
 
 
 def _collapsed_h_step(data, fs, m, law, floor=1e-8):
     """theta maximizing sum_i E log p(yhat_i | eta_i) (exact under `law`) by L-BFGS-B on
     (theta_0, increments >= floor), from the current theta; kept only if it rises."""
-    fx = data.fixed
+    fx = data.rows_at(fs)
     th0 = np.asarray(fs.theta, dtype=float)
     K = th0.size
     gam0 = np.concatenate([[th0[0]], np.maximum(np.diff(th0), floor)])
@@ -939,12 +715,12 @@ def expected_loglik(data, state, law_kind="mixture"):
     if fs.method == "windowed":
         return windowed_value(data, fs, fs.theta, m, law)
     if fs.method == "collapsed":
-        (y, s, c), const = collapsed_rows(data, fs.theta)
+        (y, s, c), const = collapsed_rows(data.rows_at(fs), fs.theta)
         return _expect_sum(law, y, s, c, m) + const
     h_lo, h_hi = _ends(data, fs.theta)
     has_lo, has_hi = _masks(data)
     E = pseudo_rows(fs.error, h_lo, h_hi, m, law, has_lo, has_hi)
-    logw = data.fixed.logw
+    logw = data.rows_at(fs).logw
     r = jnp.asarray(fs.r)
     live = r > 0
     val = jnp.where(live, r * (jnp.where(live, logw + E, 0.0)
@@ -1021,22 +797,36 @@ def _quantile(error, p):
 
 def _theta_start(noisy, error):
     """theta at the error law's quantiles of yhat's ECDF at the cuts (h for no noise and
-    no covariates), made increasing."""
+    no covariates), made increasing; with weights alone (`from_logw`), of the groups'
+    shares under a flat prior."""
     n = noisy.n
+    if noisy.yhat is None:
+        r = np.asarray(_posterior(jnp.asarray(noisy.logw), 0.0))
+        return np.maximum.accumulate(_quantile(error, np.cumsum(r.mean(axis=0))[:-1]))
     p = (np.searchsorted(np.sort(noisy.yhat), noisy.cuts, side="right") + 0.5) / (n + 1.0)
     return np.maximum.accumulate(_quantile(error, p))
 
 
 def initialize_state(data, error, method="em", L=1, offset_law="mixture",
-                     family_state_kwargs=None, prior_variance=1.0):
+                     family_state_kwargs=None, prior_variance=1.0, theta=None):
     """Engine state with h (and q(z)) at the no-covariate fit: EM rounds of (h-step, r)
-    at eta = 0 from the ECDF start, then (collapsed) the collapsed h-step from there."""
+    at eta = 0 from the ECDF start (or from the cuts `theta`), then (collapsed) the
+    collapsed h-step from there. With `estimate_h=False` h stays at that start."""
     if method not in METHODS:
         raise ValueError(f"method must be one of {METHODS}; got {method!r}")
     if method == "collapsed" and error != "logistic":  # (method="windowed" takes any law)
         raise ValueError(
             "method='collapsed' needs the logistic law (its row factors into softplus "
             "terms); the other laws take method='em'")
+    if method == "collapsed" and data.fixed.slots is None:
+        raise ValueError(
+            "method='collapsed' needs every row's weights unimodal across the groups (real "
+            "roots); method='windowed' takes any weights")
+    if theta is None:
+        theta = _theta_start(data.noisy, error)
+    theta = np.asarray(theta, dtype=float)
+    if theta.shape != (data.noisy.atoms.size - 1,) or np.any(np.diff(theta) < 0):
+        raise ValueError(f"theta must be {data.noisy.atoms.size - 1} nondecreasing cuts")
     p, n = data.X.shape[1], data.X.shape[0]
     fsk = {} if family_state_kwargs is None else dict(family_state_kwargs)
     window = fsk.pop("window", TM.DEFAULT_WINDOW) if method == "windowed" else None
@@ -1060,7 +850,7 @@ def initialize_state(data, error, method="em", L=1, offset_law="mixture",
         kw["covariate_blocks"] = tuple(replace(b, Z=-jnp.asarray(b.Z, dtype=jnp.float64))
                                        for b in kw.get("covariate_blocks", ()))
     fs = glm._init_covariate_blocks(
-        NoisyFamilyState(**kw, theta=jnp.asarray(_theta_start(data.noisy, error)),
+        NoisyFamilyState(**kw, theta=jnp.asarray(theta),
                          transformation=data.transformation), n)
     zero = jnp.zeros(n)
     null = TM.HLaw(offset=TM._point_law(), log_kappa=zero)
@@ -1149,7 +939,15 @@ def fit_noisy_transformation_susie(
         raise ValueError(f"offset_law must be point, gaussian or mixture; got {offset_law!r}")
     noisy = NoisyResponse.build(yhat, se, atoms=atoms, n_atoms=n_atoms, reach=reach,
                                 max_window=max_window)
+    return _fit(X, noisy, error, method, L, offset_law, estimate_h, max_iter, prior_variance,
+                family_state_kwargs, center, covariates, covariate_blocks)
+
+
+def _fit(X, noisy, error, method, L, offset_law, estimate_h, max_iter, prior_variance,
+         family_state_kwargs, center, covariates, covariate_blocks, theta=None):
     data = prep_data(X, noisy, error, center=center)
+    if method is None:  # weights the root form cannot take
+        method = "collapsed" if data.fixed.slots is not None else "windowed"
     blocks = tuple(covariate_blocks)
     if covariates is not None:
         Z = np.asarray(covariates, dtype=float)
@@ -1160,5 +958,49 @@ def fit_noisy_transformation_susie(
            **({"covariate_blocks": blocks} if blocks else {}),
            **(family_state_kwargs or {})}
     state = initialize_state(data, error, method=method, L=int(L), offset_law=offset_law,
-                             family_state_kwargs=fsk, prior_variance=prior_variance)
+                             family_state_kwargs=fsk, prior_variance=prior_variance,
+                             theta=theta)
     return fit_ibss(data, state, default_schedule(), max_iter=max_iter)
+
+
+def fit_latent_ordinal_susie(
+    X,
+    logw,
+    error="logistic",
+    method=None,
+    theta=None,
+    L=5,
+    offset_law="mixture",
+    estimate_h=True,
+    max_iter=50,
+    prior_variance=1.0,
+    family_state_kwargs=None,
+    center=True,
+    covariates=None,
+    covariate_blocks=(),
+):
+    """SuSiE on a latent ordered group known through weights: z_i in {0, ..., M - 1},
+    P(z_i <= m | x_i) = F(theta_m - x_i b), and `logw` (n, M) holds log p(data_i | z_i = m)
+    for any densities (up to a constant per row, -inf allowed). z is summed out, as in
+    `fit_noisy_transformation_susie`, whose rows are Gaussian weights on a grid.
+
+    `method` defaults to "collapsed" for the logistic law when every row's weights are
+    unimodal across the groups (always at M = 2) and to "windowed" otherwise. `theta` (M -
+    1,) starts the cuts, or fixes them with `estimate_h=False`. The cuts are the intercept,
+    a point estimate; for an intercept with a prior, fix them and add a ones
+    `CovariateBlock` (not both: a block and free cuts are confounded). At M = 2 with `logw
+    = (log f0, log f1)`, theta fixed at 0 and a ones block at prior variance 9 this is
+    `twogroup.fit_twogroup_susie` at fixed f0 and f1.
+
+    The weights stay fixed. To estimate the densities, run `default_schedule()` with a step
+    after the sweep that returns `with_logw(data, state, new_logw)` (`cell_posterior` gives
+    the EM weights). The free cuts are unpenalized: with estimated densities a group can
+    then empty and its cut run off. Returns the fitted GIBSSState."""
+    error = TM._error_name(error)
+    if offset_law not in ("point", "gaussian", "mixture"):
+        raise ValueError(f"offset_law must be point, gaussian or mixture; got {offset_law!r}")
+    if theta is None and not estimate_h:
+        raise ValueError("estimate_h=False needs the cuts: pass theta")
+    return _fit(X, NoisyResponse.from_logw(logw), error, method, L, offset_law, estimate_h,
+                max_iter, prior_variance, family_state_kwargs, center, covariates,
+                covariate_blocks, theta)

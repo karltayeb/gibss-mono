@@ -565,9 +565,11 @@ class TransformationData(LinearData):
     # (`glm._response_aux`); set per update from the family state
     response_rows: Any = None
 
-    def windowed_params(self, error, theta):
+    def windowed_params(self, error, theta, fs=None):
         """The windowed rows' params at coefficients theta (`windowed_params`); a data
-        type with other rows (the noisy response) overrides it."""
+        type with other rows (the noisy response) overrides it, and reads the rows'
+        weights off the family state `fs`."""
+        del fs
         d = self.design
         return windowed_params(error, *d.ends(jnp.asarray(theta)), d.exact, d.has_lo,
                                d.has_hi)
@@ -685,7 +687,7 @@ def _with_h(fs, data, theta):
     theta = jnp.asarray(theta)
     rows = kernel_rows(fs.error, *d.ends(theta), d.exact, d.has_lo, d.has_hi)
     if fs.route == "windowed":
-        params = data.windowed_params(fs.error, theta)
+        params = data.windowed_params(fs.error, theta, fs)
         return replace(fs, theta=theta, rows=fs.response.base.build(params, fs.centres))
     if fs.route in ("spectral", "vi"):
         return replace(fs, theta=theta, rows=rows[0])
@@ -788,7 +790,7 @@ def _fit_tmax(data, fs, m=None, V=None):
     A no-op off the windowed route."""
     if fs.route != "windowed":
         return fs
-    params = data.windowed_params(fs.error, fs.theta)
+    params = data.windowed_params(fs.error, fs.theta, fs)
     row = fs.response.base
 
     def double(r):
